@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Dynamic Island</string>
+    <string name="notification_channel_name">Island service</string>
+    <string name="notification_channel_description">Keeps the dynamic island overlay alive.</string>
+    <string name="foreground_notification_title">Dynamic Island is running</string>
+    <string name="foreground_notification_text">Tap to open settings</string>
+</resources>

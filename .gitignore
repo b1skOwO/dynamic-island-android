@@ -1,0 +1,22 @@
+# Gradle and Android build output
+.gradle/
+.kotlin/
+**/build/
+
+# Local machine configuration
+/local.properties
+*.iml
+.idea/
+.DS_Store
+
+# Local logs and editor backups
+.gradle-run.log
+*.orig
+
+# Signing credentials and local environment files
+*.jks
+*.keystore
+/key.properties
+.env
+.env.*
+!.env.example

@@ -1,0 +1,82 @@
+package jp.co.kosku.dynamicisland.lyrics
+
+import jp.co.kosku.dynamicisland.lyrics.model.Lyrics
+import jp.co.kosku.dynamicisland.lyrics.model.SyncedLine
+import jp.co.kosku.dynamicisland.lyrics.model.WordSegment
+import jp.co.kosku.dynamicisland.lyrics.ranking.LyricsCandidate
+import jp.co.kosku.dynamicisland.lyrics.ranking.LyricsRanker
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** Requirements 8 and 9: duration filtering and timing-alignment preference. */
+class LyricsRankingTest {
+
+    private fun candidate(
+        id: String,
+        priority: Int = 0,
+        durationMs: Long = 200_000L,
+        starts: List<Long>,
+        wordSync: Boolean = false
+    ): LyricsCandidate {
+        val synced = starts.mapIndexed { index, start ->
+            val end = starts.getOrNull(index + 1) ?: (start + 3000L)
+            SyncedLine(
+                startMs = start,
+                endMs = end,
+                text = "line$index",
+                words = if (wordSync) listOf(WordSegment(start, start + 500, "line$index")) else emptyList()
+            )
+        }
+        return LyricsCandidate(
+            providerId = id,
+            priority = priority,
+            lyrics = Lyrics(syncedLines = synced),
+            durationMs = durationMs
+        )
+    }
+
+    @Test
+    fun candidatesWithWrongDurationOrOverrunningLyricsAreRejected() {
+        val track = track(durationMs = 200_000L)
+        val good = candidate("good", starts = listOf(10_000, 20_000))
+        val wrongDuration = candidate("wrong-duration", durationMs = 190_000L, starts = listOf(10_000, 20_000))
+        val overrun = candidate("overrun", starts = listOf(10_000, 210_000))
+
+        val ranked = LyricsRanker.rank(track, listOf(good, wrongDuration, overrun))
+        assertEquals(1, ranked.size)
+        assertEquals("good", ranked[0].candidate.providerId)
+        assertFalse(LyricsRanker.isStructurallyValid(track, wrongDuration))
+        assertFalse(LyricsRanker.isStructurallyValid(track, overrun))
+    }
+
+    @Test
+    fun alignmentPreferenceRejectsOffsetCandidateAndKeepsMatchingOne() {
+        val track = track(durationMs = 200_000L)
+        // A and B align (same timings); C is shifted by 8 seconds.
+        val a = candidate("a", priority = 1, starts = listOf(10_000, 20_000, 30_000, 40_000), wordSync = true)
+        val b = candidate("b", priority = 0, starts = listOf(10_000, 20_000, 30_000, 40_000))
+        val shifted = candidate("c", starts = listOf(18_000, 28_000, 38_000, 48_000))
+
+        val ranked = LyricsRanker.rank(track, listOf(a, b, shifted))
+        assertTrue(ranked.none { it.candidate.providerId == "c" })
+        assertEquals("a", ranked.first().candidate.providerId)
+        val best = LyricsRanker.selectBest(track, listOf(a, b, shifted))
+        assertEquals("a", best?.providerId)
+    }
+
+    @Test
+    fun singleCandidateWithReasonableDurationIsAccepted() {
+        val track = track(durationMs = 200_000L)
+        val only = candidate("only", starts = listOf(5_000, 15_000))
+        assertNull(
+            LyricsRanker.selectBest(
+                track,
+                listOf(candidate("bad", durationMs = 100_000L, starts = listOf(5_000)))
+            )
+        )
+        assertEquals("only", LyricsRanker.selectBest(track, listOf(only))?.providerId)
+    }
+}

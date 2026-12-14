@@ -1,0 +1,932 @@
+package jp.co.kosku.dynamicisland.ui.island
+
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameMillis
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import jp.co.kosku.dynamicisland.AppContainer
+import jp.co.kosku.dynamicisland.core.settings.IslandSettingsState
+import jp.co.kosku.dynamicisland.domain.model.AppNotificationItem
+import jp.co.kosku.dynamicisland.domain.model.IslandContent
+import jp.co.kosku.dynamicisland.domain.model.IslandUiState
+import jp.co.kosku.dynamicisland.lyrics.model.LyricsUiState
+import jp.co.kosku.dynamicisland.lyrics.sync.PositionResolver
+import jp.co.kosku.dynamicisland.ui.lyrics.CollapsedLyricLine
+import jp.co.kosku.dynamicisland.ui.lyrics.LyricsView
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.util.Locale
+
+private val IslandBlack = Color(0xFF050507)
+private val AccentBlue = Color(0xFF8AB4FF)
+private val TextPrimary = Color(0xFFF2F4F8)
+private val TextSecondary = Color(0xFFB3B9C7)
+private val TextMuted = Color(0xFF7A8090)
+private val DividerColor = Color(0xFF23252D)
+private val CardColor = Color(0xFF15161C)
+private const val LYRICS_TICK_INTERVAL_MS = 33L
+
+private val IslandColorScheme = darkColorScheme(
+    primary = AccentBlue,
+    onPrimary = Color.Black,
+    background = IslandBlack,
+    onBackground = TextPrimary,
+    surface = IslandBlack,
+    onSurface = TextPrimary,
+    surfaceVariant = CardColor,
+    onSurfaceVariant = TextSecondary,
+    outline = Color(0xFF3A3D49)
+)
+
+/**
+ * Root of the overlay UI. Sizes itself to its content (the WindowManager
+ * window is WRAP_CONTENT) so touches outside the island pass through to the
+ * app underneath.
+ */
+@Composable
+fun DynamicIslandRoot(container: AppContainer) {
+    val state by container.islandState.collectAsState()
+    val artwork by container.artwork.collectAsState()
+    val nowMs by container.nowElapsedMs.collectAsState()
+    val settings by container.settings.state.collectAsState()
+
+    IslandTicker(container = container, state = state)
+
+    val primary = state.primary
+    if (primary is IslandContent.Idle && primary.hideCompletely) {
+        // Nothing to draw: the overlay view collapses to 0x0 and receives no touches.
+        return
+    }
+
+    var expanded by remember { mutableStateOf(false) }
+    val canExpand = primary !is IslandContent.Idle
+    LaunchedEffect(canExpand) {
+        if (!canExpand) expanded = false
+    }
+
+    val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
+    val panelWidth = (configuration.screenWidthDp.dp - 24.dp).coerceIn(200.dp, 360.dp)
+    val maxDragPx = with(density) { 56.dp.toPx() }
+    val dragX = remember { Animatable(0f) }
+    val scope = rememberCoroutineScope()
+    val interactionSource = remember { MutableInteractionSource() }
+
+    MaterialTheme(colorScheme = IslandColorScheme) {
+        Box(
+            modifier = Modifier.padding(top = 6.dp),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            Surface(
+                color = IslandBlack,
+                contentColor = TextPrimary,
+                shape = RoundedCornerShape(28.dp),
+                shadowElevation = 12.dp,
+                tonalElevation = 0.dp,
+                modifier = Modifier
+                    .widthIn(max = panelWidth)
+                    .graphicsLayer { translationX = dragX.value }
+                    .animateContentSize(animationSpec = tween(durationMillis = 140))
+                    .pointerInput(canExpand) {
+                        if (!canExpand) return@pointerInput
+                        detectHorizontalDragGestures(
+                            onDragEnd = {
+                                scope.launch {
+                                    dragX.animateTo(
+                                        targetValue = 0f,
+                                        animationSpec = spring(dampingRatio = 0.55f, stiffness = 380f)
+                                    )
+                                }
+                            },
+                            onDragCancel = {
+                                scope.launch {
+                                    dragX.animateTo(0f, spring(dampingRatio = 0.6f, stiffness = 400f))
+                                }
+                            }
+                        ) { change, dragAmount ->
+                            change.consume()
+                            val target = (dragX.value + dragAmount).coerceIn(-maxDragPx, maxDragPx)
+                            scope.launch { dragX.snapTo(target) }
+                        }
+                    }
+                    .clickable(
+                        interactionSource = interactionSource,
+                        indication = null,
+                        enabled = canExpand
+                    ) {
+                        expanded = !expanded
+                    }
+            ) {
+                if (expanded && canExpand) {
+                    ExpandedContent(
+                        container = container,
+                        state = state,
+                        artwork = artwork,
+                        nowMs = nowMs,
+                        settings = settings,
+                        width = panelWidth
+                    )
+                } else {
+                    CollapsedContent(
+                        container = container,
+                        state = state,
+                        artwork = artwork,
+                        nowMs = nowMs,
+                        settings = settings
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Battery-aware ticker:
+ *  - lyrics visible + playing  -> ~30 Hz interpolation (`withFrameMillis`)
+ *  - media playing or timer    -> 1 Hz polling
+ *  - paused / idle             -> no polling at all
+ */
+@Composable
+private fun IslandTicker(container: AppContainer, state: IslandUiState) {
+    val mediaPlaying = (state.primary as? IslandContent.Media)?.snapshot?.isPlaying == true ||
+        state.secondary.any { it is IslandContent.Media && it.snapshot.isPlaying }
+    val lyricsActive = (state.primary as? IslandContent.Media)?.lyricsUiState is LyricsUiState.Active ||
+        state.secondary.any { it is IslandContent.Media && it.lyricsUiState is LyricsUiState.Active }
+    val timerRunning = (state.primary as? IslandContent.Timer)?.let { !it.isPaused && it.remainingMs > 0L } == true ||
+        state.secondary.any { it is IslandContent.Timer && !it.isPaused && it.remainingMs > 0L }
+
+    LaunchedEffect(mediaPlaying, lyricsActive, timerRunning) {
+        when {
+            mediaPlaying && lyricsActive -> {
+                var lastTickFrameMs = 0L
+                while (true) {
+                    withFrameMillis { frameTimeMs ->
+                        if (frameTimeMs - lastTickFrameMs >= LYRICS_TICK_INTERVAL_MS) {
+                            lastTickFrameMs = frameTimeMs
+                            container.tick()
+                        }
+                    }
+                }
+            }
+            mediaPlaying || timerRunning -> {
+                while (true) {
+                    delay(1_000L)
+                    container.tick()
+                }
+            }
+            else -> Unit
+        }
+    }
+}
+
+// ---- Collapsed ----
+
+@Composable
+private fun CollapsedContent(
+    container: AppContainer,
+    state: IslandUiState,
+    artwork: ImageBitmap?,
+    nowMs: Long,
+    settings: IslandSettingsState
+) {
+    when (val primary = state.primary) {
+        is IslandContent.Media -> {
+            val headsUp = state.secondary
+                .filterIsInstance<IslandContent.Notifications>()
+                .firstOrNull()
+                ?.headsUpAlert
+            CollapsedMedia(container, primary, artwork, nowMs, settings, headsUp)
+        }
+        is IslandContent.Timer -> CollapsedTimer(primary)
+        is IslandContent.Notifications -> CollapsedNotifications(container, primary)
+        is IslandContent.Idle -> Box(Modifier.size(width = 32.dp, height = 20.dp))
+    }
+}
+
+@Composable
+private fun CollapsedMedia(
+    container: AppContainer,
+    media: IslandContent.Media,
+    artwork: ImageBitmap?,
+    nowMs: Long,
+    settings: IslandSettingsState,
+    headsUp: AppNotificationItem?
+) {
+    Row(
+        modifier = Modifier.height(40.dp).padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        ArtworkCircle(artwork, 28.dp)
+        PlaybackWaveform(
+            isPlaying = media.snapshot.isPlaying,
+            barColor = AccentBlue,
+            modifier = Modifier.width(18.dp)
+        )
+        val lyrics = media.lyricsUiState
+        when {
+            headsUp != null -> HeadsUpInline(
+                container = container,
+                item = headsUp,
+                modifier = Modifier.weight(1f, fill = false).widthIn(max = 190.dp)
+            )
+            lyrics is LyricsUiState.Active -> CollapsedLyricLine(
+                active = lyrics,
+                wordSyncEnabled = settings.wordSyncEnabled,
+                fontSize = 12.sp,
+                modifier = Modifier.weight(1f, fill = false).widthIn(max = 172.dp)
+            )
+            else -> {
+                val title = media.snapshot.title.ifBlank { "再生中" }
+                val artist = media.snapshot.artist
+                Text(
+                    text = if (artist.isBlank()) title else "$title — $artist",
+                    color = TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false).widthIn(max = 180.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CollapsedTimer(timer: IslandContent.Timer) {
+    Row(
+        modifier = Modifier.height(40.dp).padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Text(text = "⏱", color = Color(0xFFFFB74D), fontSize = 13.sp)
+        Text(
+            text = formatDuration(timer.remainingMs, alwaysShowHours = false),
+            color = TextPrimary,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace
+        )
+        if (timer.isCountUp) {
+            Text(text = "経過", color = TextMuted, fontSize = 9.sp)
+        }
+    }
+}
+
+@Composable
+private fun CollapsedNotifications(container: AppContainer, notifications: IslandContent.Notifications) {
+    if (notifications.sourceOnly) {
+        notifications.headsUpAlert?.let { NotificationSourceOnlyRow(container, it, expanded = false) }
+        return
+    }
+    val alert = notifications.headsUpAlert
+    if (alert != null) {
+        Row(
+            modifier = Modifier.height(40.dp).padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            AppIcon(container.appIcon(alert.packageName), alert.appLabel, 22.dp)
+            HeadsUpInline(
+                container = container,
+                item = alert,
+                modifier = Modifier.widthIn(max = 210.dp)
+            )
+        }
+        return
+    }
+    Row(
+        modifier = Modifier.height(40.dp).padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        notifications.items.forEach { item ->
+            AppIcon(container.appIcon(item.packageName), item.appLabel, 22.dp)
+        }
+        if (notifications.overflowCount > 0) {
+            Text(
+                text = "+${notifications.overflowCount}",
+                color = Color(0xFFD5DAE5),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+    }
+}
+
+@Composable
+private fun NotificationSourceOnlyRow(
+    container: AppContainer,
+    item: AppNotificationItem,
+    expanded: Boolean
+) {
+    Row(
+        modifier = if (expanded) Modifier.fillMaxWidth().padding(vertical = 8.dp)
+        else Modifier.height(40.dp).padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(if (expanded) 10.dp else 8.dp)
+    ) {
+        AppIcon(container.appIcon(item.packageName), item.appLabel, if (expanded) 26.dp else 22.dp)
+        Text(
+            text = item.appLabel,
+            color = TextPrimary,
+            fontSize = if (expanded) 13.sp else 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun HeadsUpInline(
+    container: AppContainer,
+    item: AppNotificationItem,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        AppIcon(container.appIcon(item.packageName), item.appLabel, 18.dp)
+        Column(modifier = Modifier.weight(1f, fill = false)) {
+            Text(
+                text = item.appLabel,
+                color = TextMuted,
+                fontSize = 9.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = item.title.ifBlank { item.text }.ifBlank { item.appLabel },
+                color = TextPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+// ---- Expanded ----
+
+@Composable
+private fun ExpandedContent(
+    container: AppContainer,
+    state: IslandUiState,
+    artwork: ImageBitmap?,
+    nowMs: Long,
+    settings: IslandSettingsState,
+    width: Dp
+) {
+    Column(
+        modifier = Modifier.width(width).padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        when (val primary = state.primary) {
+            is IslandContent.Media -> ExpandedMedia(container, primary, artwork, nowMs, settings)
+            is IslandContent.Timer -> ExpandedTimer(container, primary)
+            is IslandContent.Notifications -> ExpandedNotifications(container, primary)
+            is IslandContent.Idle -> Unit
+        }
+        val secondary = state.secondary
+        if (secondary.isNotEmpty()) {
+            HorizontalDivider(color = DividerColor, thickness = 1.dp)
+            secondary.forEach { content ->
+                SecondaryRow(container, content, artwork, nowMs)
+            }
+        }
+        Text(
+            text = "タップで折りたたむ",
+            color = Color(0xFF5F6673),
+            fontSize = 9.sp,
+            modifier = Modifier.align(Alignment.CenterHorizontally)
+        )
+    }
+}
+
+@Composable
+private fun ExpandedMedia(
+    container: AppContainer,
+    media: IslandContent.Media,
+    artwork: ImageBitmap?,
+    nowMs: Long,
+    settings: IslandSettingsState
+) {
+    val snapshot = media.snapshot
+    val actions = media.actions
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            ArtworkCircle(artwork, 56.dp)
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = snapshot.title.ifBlank { "再生中" },
+                    color = TextPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = snapshot.artist.ifBlank { "不明なアーティスト" },
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (snapshot.album.isNotBlank()) {
+                    Text(
+                        text = snapshot.album,
+                        color = TextMuted,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            PlaybackWaveform(
+                isPlaying = snapshot.isPlaying,
+                barColor = AccentBlue,
+                modifier = Modifier.width(20.dp)
+            )
+        }
+
+        val lyrics = media.lyricsUiState
+        if (lyrics is LyricsUiState.Active) {
+            val position = PositionResolver.resolve(snapshot, nowMs)
+            LyricsView(
+                active = lyrics,
+                positionMs = position,
+                wordSyncEnabled = settings.wordSyncEnabled,
+                maxVisibleLines = settings.maxVisibleLines,
+                fontSize = settings.fontSizeSp.sp,
+                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)
+            )
+        }
+
+        val duration = snapshot.durationMs.coerceAtLeast(1L)
+        val position = PositionResolver.resolve(snapshot, nowMs).coerceIn(0L, duration)
+        var dragValue by remember(snapshot.track.key) { mutableStateOf<Float?>(null) }
+        val fraction = dragValue ?: (position.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+        Slider(
+            value = fraction,
+            onValueChange = { dragValue = it },
+            onValueChangeFinished = {
+                dragValue?.let { container.seekTo((it * duration).toLong()) }
+                dragValue = null
+            },
+            enabled = actions.canSeek,
+            colors = SliderDefaults.colors(
+                thumbColor = Color.White,
+                activeTrackColor = AccentBlue,
+                inactiveTrackColor = Color(0xFF2E313B),
+                disabledThumbColor = Color(0xFF8A8F9B),
+                disabledActiveTrackColor = Color(0xFF4D5361),
+                disabledInactiveTrackColor = Color(0xFF23252D)
+            ),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(
+                text = formatTime(position),
+                color = TextMuted,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace
+            )
+            Text(
+                text = formatTime(snapshot.durationMs),
+                color = TextMuted,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ControlButton(
+                glyph = "⏮",
+                enabled = actions.canSkipPrevious,
+                onClick = { container.skipPrevious() }
+            )
+            Spacer(Modifier.width(18.dp))
+            PlayPauseButton(isPlaying = snapshot.isPlaying) { container.togglePlayPause() }
+            Spacer(Modifier.width(18.dp))
+            ControlButton(
+                glyph = "⏭",
+                enabled = actions.canSkipNext,
+                onClick = { container.skipNext() }
+            )
+        }
+    }
+}
+
+@Composable
+private fun ExpandedTimer(container: AppContainer, timer: IslandContent.Timer) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = timer.title,
+            color = TextSecondary,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(text = "⏱", color = Color(0xFFFFB74D), fontSize = 20.sp)
+            Text(
+                text = formatDuration(timer.remainingMs, alwaysShowHours = true),
+                color = TextPrimary,
+                fontSize = 34.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+        if (timer.isCountUp) {
+            Text(text = "経過時間", color = TextMuted, fontSize = 10.sp)
+        }
+        if (timer.actions.isNotEmpty()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                timer.actions.forEach { action ->
+                    OutlinedButton(
+                        onClick = { container.fireNotificationAction(timer.key, action.index) },
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
+                    ) {
+                        Text(text = action.title, fontSize = 12.sp, color = TextPrimary)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExpandedNotifications(container: AppContainer, notifications: IslandContent.Notifications) {
+    if (notifications.sourceOnly) {
+        notifications.headsUpAlert?.let { NotificationSourceOnlyRow(container, it, expanded = true) }
+        return
+    }
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        notifications.items.forEach { item ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(CardColor)
+                    .clickable { container.openNotification(item.key) }
+                    .padding(horizontal = 8.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                AppIcon(container.appIcon(item.packageName), item.appLabel, 26.dp)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = item.appLabel,
+                        color = TextMuted,
+                        fontSize = 9.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = item.title.ifBlank { item.text }.ifBlank { "(タイトルなし)" },
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (item.text.isNotBlank() && item.text != item.title) {
+                        Text(
+                            text = item.text,
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+        if (notifications.overflowCount > 0) {
+            Text(
+                text = "他 ${notifications.overflowCount} 件の通知",
+                color = TextMuted,
+                fontSize = 10.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun SecondaryRow(
+    container: AppContainer,
+    content: IslandContent,
+    artwork: ImageBitmap?,
+    nowMs: Long
+) {
+    when (content) {
+        is IslandContent.Media -> Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            ArtworkCircle(artwork, 20.dp)
+            Text(
+                text = listOf(
+                    content.snapshot.title.ifBlank { "再生中" },
+                    content.snapshot.artist
+                ).filter { it.isNotBlank() }.joinToString(" · "),
+                color = TextSecondary,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = formatTime(PositionResolver.resolve(content.snapshot, nowMs)),
+                color = TextMuted,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+        is IslandContent.Timer -> Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(text = "⏱", color = Color(0xFFFFB74D), fontSize = 11.sp)
+            Text(
+                text = content.title,
+                color = TextSecondary,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = formatDuration(content.remainingMs, alwaysShowHours = false),
+                color = TextPrimary,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+        is IslandContent.Notifications -> Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            content.items.take(4).forEach { item ->
+                AppIcon(container.appIcon(item.packageName), item.appLabel, 18.dp)
+            }
+            val count = content.items.size + content.overflowCount
+            Text(
+                text = "通知 $count 件",
+                color = TextSecondary,
+                fontSize = 11.sp,
+                modifier = Modifier.weight(1f)
+            )
+            Text(text = "（優先度: 低）", color = Color(0xFF5F6673), fontSize = 9.sp)
+        }
+        is IslandContent.Idle -> Unit
+    }
+}
+
+// ---- Shared small pieces ----
+
+@Composable
+private fun ArtworkCircle(artwork: ImageBitmap?, size: Dp) {
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(
+                Brush.linearGradient(listOf(Color(0xFF2B2F3B), Color(0xFF15171E)))
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        if (artwork != null) {
+            Image(
+                bitmap = artwork,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Text(text = "♪", color = Color(0xFFB8C6FF), fontSize = (size.value * 0.46f).sp)
+        }
+    }
+}
+
+@Composable
+private fun PlaybackWaveform(
+    isPlaying: Boolean,
+    barColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val transition = rememberInfiniteTransition(label = "waveform")
+    val amplitudes = List(BAR_COUNT) { index ->
+        transition.animateFloat(
+            initialValue = 0.25f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(
+                    durationMillis = 380 + index * 85,
+                    easing = LinearEasing
+                ),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "bar$index"
+        )
+    }
+    Row(
+        modifier = modifier.height(BAR_MAX_HEIGHT),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        amplitudes.forEachIndexed { index, amplitude ->
+            val fraction = if (isPlaying) amplitude.value else 0.28f + 0.06f * (index % 3)
+            Box(
+                modifier = Modifier
+                    .width(2.dp)
+                    .height(BAR_MAX_HEIGHT * fraction.coerceIn(0.12f, 1f))
+                    .clip(RoundedCornerShape(1.dp))
+                    .background(barColor)
+            )
+        }
+    }
+}
+
+private val BAR_MAX_HEIGHT = 16.dp
+private const val BAR_COUNT = 5
+
+@Composable
+private fun AppIcon(icon: ImageBitmap?, label: String, size: Dp) {
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(Color(0xFF24252D)),
+        contentAlignment = Alignment.Center
+    ) {
+        if (icon != null) {
+            Image(
+                bitmap = icon,
+                contentDescription = label,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Text(
+                text = label.take(1).uppercase(Locale.ROOT),
+                color = Color.White,
+                fontSize = (size.value * 0.48f).sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+    }
+}
+
+@Composable
+private fun ControlButton(
+    glyph: String,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(38.dp)
+            .clip(CircleShape)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = glyph,
+            color = TextPrimary.copy(alpha = if (enabled) 1f else 0.3f),
+            fontSize = 18.sp
+        )
+    }
+}
+
+@Composable
+private fun PlayPauseButton(isPlaying: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(42.dp)
+            .clip(CircleShape)
+            .background(Color.White)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = if (isPlaying) "⏸" else "▶",
+            color = Color.Black,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Bold
+        )
+    }
+}
+
+// ---- Formatting ----
+
+internal fun formatDuration(ms: Long, alwaysShowHours: Boolean): String {
+    val totalSeconds = ms.coerceAtLeast(0L) / 1000L
+    val hours = totalSeconds / 3600L
+    val minutes = (totalSeconds % 3600L) / 60L
+    val seconds = totalSeconds % 60L
+    return if (hours > 0L || alwaysShowHours) {
+        String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
+    } else {
+        String.format(Locale.US, "%02d:%02d", minutes, seconds)
+    }
+}
+
+internal fun formatTime(ms: Long): String {
+    val totalSeconds = ms.coerceAtLeast(0L) / 1000L
+    val hours = totalSeconds / 3600L
+    val minutes = (totalSeconds % 3600L) / 60L
+    val seconds = totalSeconds % 60L
+    return if (hours > 0L) {
+        String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
+    } else {
+        String.format(Locale.US, "%d:%02d", minutes, seconds)
+    }
+}
