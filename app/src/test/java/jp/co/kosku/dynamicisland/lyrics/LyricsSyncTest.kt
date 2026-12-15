@@ -31,6 +31,21 @@ class LyricsSyncTest {
     }
 
     @Test
+    fun remainingTimeAndFractionFollowPlaybackAndPause() {
+        val playing = snapshot(positionMs = 10_000, durationMs = 30_000, sampledAtMs = 1_000, isPlaying = true)
+
+        assertEquals(17_500L, PositionResolver.remainingMs(playing, 3_500L))
+        assertEquals(17_500f / 30_000f, PositionResolver.remainingFraction(playing, 3_500L), 0.0001f)
+
+        val paused = playing.copy(isPlaying = false)
+        assertEquals(20_000L, PositionResolver.remainingMs(paused, 99_000L))
+        assertEquals(20_000f / 30_000f, PositionResolver.remainingFraction(paused, 99_000L), 0.0001f)
+
+        assertEquals(0L, PositionResolver.remainingMs(playing, 100_000L))
+        assertEquals(0f, PositionResolver.remainingFraction(playing.copy(durationMs = 0L), 100_000L), 0.0001f)
+    }
+
+    @Test
     fun timelineSelectsCurrentLineInterludeAndRemaining() {
         val lyrics = Lyrics(
             syncedLines = listOf(

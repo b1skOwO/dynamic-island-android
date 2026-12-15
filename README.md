@@ -9,7 +9,7 @@
 ## 主な機能
 
 - **オーバーレイ島**: `SYSTEM_ALERT_WINDOW` を使った `TYPE_APPLICATION_OVERLAY` ウィンドウを、常駐フォアグラウンドサービス（`specialUse`）から表示します。
-- **メディア表示**: `MediaSessionManager` から再生中セッションのタイトル・アーティスト・アルバム・アルバムアートを取得し、折りたたみ／展開表示します。展開時は再生/一時停止、前後スキップ、シークバーを操作できます（セッションが対応を報告している操作のみ有効）。
+- **メディア表示**: `MediaSessionManager` から再生中セッションのタイトル・アーティスト・アルバム・アルバムアートを取得し、折りたたみ／展開表示します。展開時は再生/一時停止、前後スキップ、シークバーを操作できます（セッションが対応を報告している操作のみ有効）。アートワークの周囲には曲の残り時間を示す円形リングを表示し、曲開始時に満円、再生に伴って残り割合まで縮小します。
 - **歌詞同期**: PetitLyrics、LyricsPlus、Unison、LRCLIB、NetEaseを並列検索し、採用したタイムスタンプ付き歌詞（LRC/TTML等）を現在位置に合わせて表示します。単語タイムスタンプがある場合は段階ハイライトし、行の切り替わりは単語・CJK文字単位のstaggerで表示します。
 - **タイマー**: 通知の chronometer または `alarm` / `timer` / `stopwatch` カテゴリからタイマーを推定し、残り時間（または経過時間）を表示します。通知にアクションがあれば展開表示から実行できます。
 - **通知**: 通常通知のアプリアイコンを最大 4 件＋オーバーフロー件数で表示し、展開すると一覧から通知をタップして開けます。音楽再生中に新着通知が来ると、通知元アプリのアイコンと名前だけを一定時間表示します。
@@ -182,7 +182,7 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 - タップで折りたたみ／展開を切り替えます。
 - 設定画面の横・縦スライダーで保存位置を調整できます（横 -80〜80dp、縦 0〜64dp）。横ドラッグは従来どおり最大 ±56dp の一時的な視覚効果です。
 - 展開時はクロスフェードしながらspringでサイズが変わります。展開・縮小やサイズ変更のアニメーション中は、透明余白が背面タップを吸わないよう島のタッチを一時的に無効化します。
-- 展開時のメディア表示にはアートワーク、曲情報、歌詞、シークバー、前後スキップ、再生/一時停止があります。再生/一時停止・スキップ・シークは、セッションが報告した対応操作に応じて有効になります。
+- 展開時のメディア表示にはアートワーク、曲情報、歌詞、シークバー、前後スキップ、再生/一時停止があります。再生/一時停止・スキップ・シークは、セッションが報告した対応操作に応じて有効になります。折りたたみ・展開・セカンダリ行のアートワークには、残り時間に比例する円形リングが付きます。
 - 展開時の通知一覧は行タップで通知を開きます（通知アクションボタンは一覧には表示しません）。
 - 待機時に「完全に隠す」が ON の場合、オーバーレイの中身は描画されません。
 
@@ -214,7 +214,7 @@ ANDROID_HOME=/path/to/Android/Sdk ANDROID_SDK_ROOT=/path/to/Android/Sdk \
 
 ### 最終確認結果
 
-- 変更後に上記コマンドを実行し、**BUILD SUCCESSFUL（exit code 0）** を確認しました。debugのJVM単体テストは **131件成功・失敗0・skip 0** です。JSON解析にはtest-scopeの`org.json`依存を使い、provider fixtureテストも実行しています。
+- 変更後に上記コマンドを実行し、**BUILD SUCCESSFUL（exit code 0）** を確認しました。debugのJVM単体テストは **132件成功・失敗0・skip 0** です。JSON解析にはtest-scopeの`org.json`依存を使い、provider fixtureテストも実行しています。
 - デバッグ APK: `app/build/outputs/apk/debug/app-debug.apk`。
 - 実機・エミュレータでのインストールや動作確認は行っていません（Xiaomi 実機は未接続）。instrumentation テストもありません。
 
@@ -253,7 +253,7 @@ LRCLIB/NetEaseの✓は同期LRC候補、—は今回確認できなかったこ
 
 ## テストカバレッジ
 
-JVM 単体テストは16ファイル・131ケースで、Androidフレームワークに依存しないロジックを対象にしています。
+JVM 単体テストは16ファイル・132ケースで、Androidフレームワークに依存しないロジックを対象にしています。
 
 | ファイル | 件数 | 対象 |
 |---|---|---|
@@ -266,7 +266,7 @@ JVM 単体テストは16ファイル・131ケースで、Androidフレームワ�
 | `lyrics/LyricsProviderTest.kt` | 10 | LRCLIB exact/search、アーティスト一致優先、逐次クエリ間隔、slow exact後のsearch、429処理 |
 | `lyrics/NewLyricsProvidersTest.kt` | 7 | LyricsPlus/Unisonのクエリ、単語・行同期、背景分離、songParts曲長、LRC/TTML、429 |
 | `lyrics/LyricsRankingTest.kt` | 11 | LCS alignment（繰り返し行を含む）、曲長、word sync、検証済みduration、provider優先度タイブレーク |
-| `lyrics/LyricsSyncTest.kt` | 16 | 位置補間、再生速度、一時停止、歌詞行、PlaybackGate（seek時維持を含む） |
+| `lyrics/LyricsSyncTest.kt` | 17 | 位置補間、残り時間・残り割合、再生速度、一時停止、歌詞行、PlaybackGate（seek時維持を含む） |
 | `lyrics/LyricsLookupTest.kt` | 26 | identity、settle、miss TTL、Found格上げ、provider別cooldown、診断履歴、rate limiter、race、同期歌詞の採用、マークアップ除去 |
 | `lyrics/LyricsTextCleanerTest.kt` | 2 | HTMLタグ除去、エンティティ復号、カンマ後スペース、単語タイミング保持 |
 | `lyrics/LyricsTrackIdentityTest.kt` | 1 | アーティスト・曲名のidentity正規化 |
@@ -276,7 +276,7 @@ JVM 単体テストは16ファイル・131ケースで、Androidフレームワ�
 
 ### テストで未カバーの範囲
 
-- Android フレームワーク層: `IslandNotificationService`、`IslandOverlayService`、`MainActivity`、通知/メディアセッション収集、`WindowManager`、`SharedPreferences`、Compose UI（`DynamicIslandComposables`、`LyricsView` の単語ハイライト／行送りstagger／マーキー描画）
+- Android フレームワーク層: `IslandNotificationService`、`IslandOverlayService`、`MainActivity`、通知/メディアセッション収集、`WindowManager`、`SharedPreferences`、Compose UI（`DynamicIslandComposables` のアートワーク残り時間リング、`LyricsView` の単語ハイライト／行送りstagger／マーキー描画）
 - 5 providerのライブHTTP通信・実APIの応答変化（providerのJSON/XML/TTML解析はfixtureを使った単体テストで確認）
 - `StateCoordinator` のタイマーを含む全複合パターン、`TimerDetector` の全通知バリエーション
 - `AppContainer` の配線（歌詞機能ON/OFF・オーバーレイ実行状態による検索ゲート、キャッシュ・レート制限・設定反映を含む）

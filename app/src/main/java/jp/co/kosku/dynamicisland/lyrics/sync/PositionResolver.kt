@@ -20,4 +20,21 @@ object PositionResolver {
         if (duration > 0L && position > duration) position = duration
         return position
     }
+
+    /** Remaining time of the track; zero when the duration is unknown or the track has ended. */
+    fun remainingMs(snapshot: MediaSnapshot, nowMs: Long): Long {
+        val duration = snapshot.durationMs
+        if (duration <= 0L) return 0L
+        val position = resolve(snapshot, nowMs).coerceIn(0L, duration)
+        return (duration - position).coerceAtLeast(0L)
+    }
+
+    /** Remaining share of the track: 1 at the start, 0 at the end (or when duration is unknown). */
+    fun remainingFraction(snapshot: MediaSnapshot, nowMs: Long): Float {
+        val duration = snapshot.durationMs
+        if (duration <= 0L) return 0f
+        return (remainingMs(snapshot, nowMs).toDouble() / duration.toDouble())
+            .toFloat()
+            .coerceIn(0f, 1f)
+    }
 }

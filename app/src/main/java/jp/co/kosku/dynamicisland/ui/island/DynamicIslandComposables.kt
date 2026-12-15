@@ -15,6 +15,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -58,9 +59,13 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -82,6 +87,7 @@ import jp.co.kosku.dynamicisland.domain.model.AppNotificationItem
 import jp.co.kosku.dynamicisland.domain.model.IslandContent
 import jp.co.kosku.dynamicisland.domain.model.IslandUiState
 import jp.co.kosku.dynamicisland.lyrics.model.LyricsUiState
+import jp.co.kosku.dynamicisland.lyrics.model.MediaSnapshot
 import jp.co.kosku.dynamicisland.lyrics.sync.PositionResolver
 import jp.co.kosku.dynamicisland.ui.lyrics.CollapsedLyricLine
 import jp.co.kosku.dynamicisland.ui.lyrics.LyricsView
@@ -97,6 +103,7 @@ private val TextSecondary = Color(0xFFB3B9C7)
 private val TextMuted = Color(0xFF7A8090)
 private val DividerColor = Color(0xFF23252D)
 private val CardColor = Color(0xFF15161C)
+private val ArtworkRingTrack = Color(0x33FFFFFF)
 private const val LYRICS_TICK_INTERVAL_MS = 33L
 
 private val IslandColorScheme = darkColorScheme(
@@ -617,7 +624,7 @@ private fun CollapsedMedia(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        ArtworkCircle(artwork, 28.dp)
+        ArtworkCircle(container, artwork, media.snapshot, 28.dp)
         PlaybackWaveform(
             isPlaying = media.snapshot.isPlaying,
             barColor = AccentBlue,
@@ -845,7 +852,7 @@ private fun ExpandedMedia(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            ArtworkCircle(artwork, 56.dp)
+            ArtworkCircle(container, artwork, snapshot, 56.dp)
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
@@ -1131,7 +1138,7 @@ private fun SecondaryMediaRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        ArtworkCircle(artwork, 20.dp)
+        ArtworkCircle(container, artwork, media.snapshot, 20.dp)
         Text(
             text = listOf(
                 media.snapshot.title.ifBlank { "再生中" },
@@ -1204,29 +1211,87 @@ private fun timerRemaining(timer: IslandContent.Timer, nowMs: Long): Long = when
 
 // ---- Shared small pieces ----
 
+/**
+ * Album art with a circular remaining-time indicator. The accent arc is full at
+ * the start of a track and shrinks with the remaining share of the duration; a
+ * faint full ring is kept as the track when the duration is unknown or elapsed.
+ */
 @Composable
-private fun ArtworkCircle(artwork: ImageBitmap?, size: Dp) {
+private fun ArtworkCircle(
+    container: AppContainer,
+    artwork: ImageBitmap?,
+    snapshot: MediaSnapshot,
+    size: Dp
+) {
+    val nowMs by container.nowElapsedMs.collectAsState()
+    val remainingFraction = PositionResolver.remainingFraction(snapshot, nowMs)
+    val stroke = (size * 0.08f).coerceIn(1.5.dp, 3.dp)
+    val gap = (size * 0.055f).coerceIn(1.dp, 2.dp)
+    val outerSize = size + (stroke + gap) * 2f
+
     Box(
-        modifier = Modifier
-            .size(size)
-            .clip(CircleShape)
-            .background(
-                Brush.linearGradient(listOf(Color(0xFF2B2F3B), Color(0xFF15171E)))
-            ),
+        modifier = Modifier.size(outerSize),
         contentAlignment = Alignment.Center
     ) {
-        if (artwork != null) {
-            Image(
-                bitmap = artwork,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize()
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val canvasSize = this.size
+            val strokePx = stroke.toPx()
+            val diameter = (canvasSize.minDimension - strokePx).coerceAtLeast(0f)
+            val center = Offset(canvasSize.width / 2f, canvasSize.height / 2f)
+            val arcSize = Size(diameter, diameter)
+            val arcTopLeft = Offset(
+                center.x - diameter / 2f,
+                center.y - diameter / 2f
             )
-        } else {
-            Text(text = "♪", color = Color(0xFFB8C6FF), fontSize = (size.value * 0.46f).sp)
+            drawCircle(
+                color = ArtworkRingTrack,
+                radius = diameter / 2f,
+                center = center,
+                style = Stroke(width = strokePx)
+            )
+            val sweep = remainingFraction.coerceIn(0f, 1f) * 360f
+            when {
+                sweep >= FULL_ARC_SWEEP -> drawCircle(
+                    color = AccentBlue,
+                    radius = diameter / 2f,
+                    center = center,
+                    style = Stroke(width = strokePx)
+                )
+                sweep > 0f -> drawArc(
+                    color = AccentBlue,
+                    startAngle = -90f,
+                    sweepAngle = sweep,
+                    useCenter = false,
+                    topLeft = arcTopLeft,
+                    size = arcSize,
+                    style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .size(size)
+                .clip(CircleShape)
+                .background(
+                    Brush.linearGradient(listOf(Color(0xFF2B2F3B), Color(0xFF15171E)))
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            if (artwork != null) {
+                Image(
+                    bitmap = artwork,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Text(text = "♪", color = Color(0xFFB8C6FF), fontSize = (size.value * 0.46f).sp)
+            }
         }
     }
 }
+
+private const val FULL_ARC_SWEEP = 359.999f
 
 @Composable
 private fun PlaybackWaveform(
