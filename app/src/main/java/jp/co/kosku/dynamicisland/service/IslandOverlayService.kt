@@ -140,7 +140,9 @@ class IslandOverlayService : Service() {
             setViewTreeViewModelStoreOwner(owner)
             setViewTreeSavedStateRegistryOwner(owner)
             setContent {
-                DynamicIslandRoot(container)
+                DynamicIslandRoot(container) { widthPx, heightPx, reason ->
+                    resizeOverlayWindow(widthPx, heightPx, reason)
+                }
             }
         }
         val params = buildLayoutParams()
@@ -262,6 +264,31 @@ class IslandOverlayService : Service() {
         }
     }
 
+    /** Applies only endpoint/stable sizes; animation frames never call this method. */
+    private fun resizeOverlayWindow(widthPx: Int, heightPx: Int, reason: String): Boolean {
+        if (widthPx <= 0 || heightPx <= 0) return false
+        val view = composeView ?: return false
+        if (!view.isAttachedToWindow) return false
+        val params = overlayParams ?: return false
+        val manager = windowManager ?: return false
+        if (params.width == widthPx && params.height == heightPx) return true
+
+        val oldWidth = params.width
+        val oldHeight = params.height
+        params.width = widthPx
+        params.height = heightPx
+        return try {
+            manager.updateViewLayout(view, params)
+            Log.d(TAG, "Overlay size update: reason=$reason size=${widthPx}x${heightPx}px")
+            true
+        } catch (e: Exception) {
+            params.width = oldWidth
+            params.height = oldHeight
+            Log.w(TAG, "Unable to resize overlay window (reason=$reason)", e)
+            false
+        }
+    }
+
     private fun applyOffsets(state: IslandSettingsState) {
         val view = composeView ?: return
         if (!view.isAttachedToWindow) return
@@ -283,8 +310,8 @@ class IslandOverlayService : Service() {
     private fun buildLayoutParams(): WindowManager.LayoutParams =
         WindowManager.LayoutParams().apply {
             val settings = container.settings.state.value
-            // Match the window to the island so transparent space never blocks
-            // touches to the app underneath it.
+            // Start with wrap content, then pin exact dimensions from Compose
+            // once measured and resize only at stable/animation endpoints.
             width = WindowManager.LayoutParams.WRAP_CONTENT
             height = WindowManager.LayoutParams.WRAP_CONTENT
             type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY

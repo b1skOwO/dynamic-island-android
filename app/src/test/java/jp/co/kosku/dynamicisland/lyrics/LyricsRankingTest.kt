@@ -65,6 +65,21 @@ class LyricsRankingTest {
     }
 
     @Test
+    fun fiveSecondDurationDeltaIsAcceptedButScoresBelowOneSecondDelta() {
+        val track = track(durationMs = 200_000L)
+        val oneSecondDelta = candidate("one-second", durationMs = 201_000L, starts = listOf(10_000, 20_000))
+        val fiveSecondDelta = candidate("five-seconds", durationMs = 205_000L, starts = listOf(10_000, 20_000))
+
+        val ranked = LyricsRanker.rank(track, listOf(oneSecondDelta, fiveSecondDelta))
+
+        assertEquals(2, ranked.size)
+        val oneScore = ranked.single { it.candidate.providerId == "one-second" }.score
+        val fiveScore = ranked.single { it.candidate.providerId == "five-seconds" }.score
+        assertTrue("5-second candidate should remain eligible", LyricsRanker.isStructurallyValid(track, fiveSecondDelta))
+        assertTrue("larger duration delta should reduce score", fiveScore < oneScore)
+    }
+
+    @Test
     fun alignmentPreferenceRejectsOffsetCandidateAndKeepsMatchingOne() {
         val track = track(durationMs = 200_000L)
         // A and B align (same timings); C is shifted by 8 seconds.
@@ -82,7 +97,7 @@ class LyricsRankingTest {
     @Test
     fun singleCandidateWithReasonableDurationIsAccepted() {
         val track = track(durationMs = 200_000L)
-        val only = candidate("only", starts = listOf(5_000, 15_000))
+        val only = candidate("only", starts = listOf(10_000, 70_000, 130_000), wordSync = true)
         assertNull(
             LyricsRanker.selectBest(
                 track,

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<response>
+  <songs>
+    <song>
+      <title>Song</title>
+      <artist>Artist</artist>
+      <album>Album</album>
+      <duration>180000</duration>
+      <lyricsType>3</lyricsType>
+      <lyricsData>__WSY_BASE64__</lyricsData>
+    </song>
+  </songs>
+</response>

@@ -77,6 +77,9 @@ class ProviderRateLimiter(
 
     private var enabledState = enabled
     private val buckets = HashMap<String, Bucket>()
+    private val minimumIntervalsMs = HashMap<String, Long>()
+    private val lastHardAcquiredAtMs = HashMap<String, Long>()
+    private val blockedUntilMs = HashMap<String, Long>()
 
     @Synchronized
     fun setEnabled(enabled: Boolean) {
@@ -87,8 +90,18 @@ class ProviderRateLimiter(
 
     @Synchronized
     fun tryAcquire(providerId: String): Boolean {
-        if (!enabledState) return true
         val now = clock.nowMs()
+        if (now < (blockedUntilMs[providerId] ?: Long.MIN_VALUE)) return false
+        val minimumIntervalMs = minimumIntervalsMs[providerId] ?: 0L
+        val lastAcquiredAtMs = lastHardAcquiredAtMs[providerId]
+        if (minimumIntervalMs > 0L && lastAcquiredAtMs != null &&
+            (now - lastAcquiredAtMs).coerceAtLeast(0L) < minimumIntervalMs
+        ) return false
+
+        if (!enabledState) {
+            if (minimumIntervalMs > 0L) lastHardAcquiredAtMs[providerId] = now
+            return true
+        }
         val bucket = buckets.getOrPut(providerId) { Bucket(burst, now) }
         val elapsedMs = (now - bucket.lastRefillMs).coerceAtLeast(0L)
         if (elapsedMs > 0) {
@@ -97,7 +110,24 @@ class ProviderRateLimiter(
         }
         if (bucket.tokens < 1.0) return false
         bucket.tokens -= 1.0
+        if (minimumIntervalMs > 0L) lastHardAcquiredAtMs[providerId] = now
         return true
+    }
+
+    /** Applies a non-bypassable spacing floor, even when the user disables the token bucket. */
+    @Synchronized
+    fun setMinimumIntervalMs(providerId: String, intervalMs: Long) {
+        if (intervalMs <= 0L) minimumIntervalsMs.remove(providerId)
+        else minimumIntervalsMs[providerId] = intervalMs
+    }
+
+    /** Blocks future attempts for [durationMs]; the current track is never retried here. */
+    @Synchronized
+    fun blockFor(providerId: String, durationMs: Long) {
+        if (durationMs <= 0L) return
+        val now = clock.nowMs()
+        val until = if (now > Long.MAX_VALUE - durationMs) Long.MAX_VALUE else now + durationMs
+        blockedUntilMs[providerId] = maxOf(blockedUntilMs[providerId] ?: Long.MIN_VALUE, until)
     }
 
     @Synchronized
@@ -109,5 +139,9 @@ class ProviderRateLimiter(
     }
 
     @Synchronized
-    fun reset() = buckets.clear()
+    fun reset() {
+        buckets.clear()
+        lastHardAcquiredAtMs.clear()
+        blockedUntilMs.clear()
+    }
 }

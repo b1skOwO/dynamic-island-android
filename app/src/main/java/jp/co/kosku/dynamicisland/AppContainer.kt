@@ -26,6 +26,9 @@ import jp.co.kosku.dynamicisland.lyrics.model.Lyrics
 import jp.co.kosku.dynamicisland.lyrics.model.MediaSnapshot
 import jp.co.kosku.dynamicisland.lyrics.model.identityKey
 import jp.co.kosku.dynamicisland.lyrics.provider.LrcLibProvider
+import jp.co.kosku.dynamicisland.lyrics.provider.NetEaseProvider
+import jp.co.kosku.dynamicisland.lyrics.provider.PetitLyricsProvider
+import jp.co.kosku.dynamicisland.lyrics.provider.UrlConnectionHttpClient
 import jp.co.kosku.dynamicisland.lyrics.sync.LyricsTimeline
 import jp.co.kosku.dynamicisland.lyrics.sync.PlaybackGate
 import jp.co.kosku.dynamicisland.lyrics.sync.PositionResolver
@@ -73,11 +76,17 @@ class AppContainer(context: Context) {
     private val playbackGate = PlaybackGate()
     val cache = LyricsCache(settings.state.value.cacheSize)
     val rateLimiter = ProviderRateLimiter(clock)
+    private val lyricsHttpClient = UrlConnectionHttpClient()
+    private val providerPriorityOrder = settings.state.value.providerPriority
 
     val lyrics = LyricsLookupService(
         scope = scope,
         clock = clock,
-        providers = listOf(LrcLibProvider(priority = 0)),
+        providers = listOf(
+            PetitLyricsProvider(lyricsHttpClient, priority = providerPriority("petitlyrics", 0)),
+            LrcLibProvider(httpClient = lyricsHttpClient, priority = providerPriority("lrclib", 1)),
+            NetEaseProvider(httpClient = lyricsHttpClient, priority = providerPriority("netease", 2))
+        ),
         cache = cache,
         rateLimiter = rateLimiter,
         providerTimeoutMs = settings.state.value.providerTimeoutMs
@@ -99,6 +108,7 @@ class AppContainer(context: Context) {
     val islandState: StateFlow<IslandUiState>
 
     init {
+        rateLimiter.setMinimumIntervalMs("petitlyrics", 30_000L)
         scope.launch {
             media.collect { lyrics.update(it) }
         }
@@ -165,6 +175,9 @@ class AppContainer(context: Context) {
         }
         return cachedTimeline
     }
+
+    private fun providerPriority(id: String, fallback: Int): Int =
+        providerPriorityOrder.indexOf(id).takeIf { it >= 0 } ?: fallback
 
     fun onMediaSnapshot(snapshot: MediaSnapshot?) {
         media.value = snapshot

@@ -5,6 +5,7 @@ import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -50,7 +51,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameMillis
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -60,12 +63,16 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.SubcomposeLayout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import jp.co.kosku.dynamicisland.AppContainer
@@ -78,6 +85,7 @@ import jp.co.kosku.dynamicisland.lyrics.sync.PositionResolver
 import jp.co.kosku.dynamicisland.ui.lyrics.CollapsedLyricLine
 import jp.co.kosku.dynamicisland.ui.lyrics.LyricsView
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -107,7 +115,10 @@ private val IslandColorScheme = darkColorScheme(
  * content so touches outside the island reach the app underneath.
  */
 @Composable
-fun DynamicIslandRoot(container: AppContainer) {
+fun DynamicIslandRoot(
+    container: AppContainer,
+    onResizeWindow: (widthPx: Int, heightPx: Int, reason: String) -> Boolean
+) {
     val state by container.islandState.collectAsState()
     val artwork by container.artwork.collectAsState()
     val settings by container.settings.state.collectAsState()
@@ -116,13 +127,74 @@ fun DynamicIslandRoot(container: AppContainer) {
 
     val primary = state.primary
     if (primary is IslandContent.Idle && primary.hideCompletely) {
+        LaunchedEffect(Unit) {
+            onResizeWindow(1, 1, "hidden-idle")
+        }
         return
     }
 
     var expanded by remember { mutableStateOf(false) }
+    var preparingExpansion by remember { mutableStateOf(false) }
+    var preparedExpandedSize by remember { mutableStateOf(IntSize.Zero) }
+    var expandedWindowReady by remember { mutableStateOf(false) }
+    var transitionGeneration by remember { mutableStateOf(0) }
+    var stableIslandSize by remember { mutableStateOf(IntSize.Zero) }
+    val latestIslandSize = remember { IslandSizeHolder() }
     val canExpand = primary !is IslandContent.Idle
+    val contentTransition = updateTransition(
+        targetState = expanded && canExpand,
+        label = "island-expanded-content"
+    )
+
     LaunchedEffect(canExpand) {
-        if (!canExpand) expanded = false
+        if (!canExpand) {
+            transitionGeneration++
+            preparingExpansion = false
+            expanded = false
+        }
+    }
+
+    // Measure the expanded endpoint and resize before changing the transition target.
+    LaunchedEffect(preparingExpansion, preparedExpandedSize, transitionGeneration, canExpand) {
+        if (!preparingExpansion || !canExpand ||
+            preparedExpandedSize.width <= 0 || preparedExpandedSize.height <= 0
+        ) return@LaunchedEffect
+
+        val generation = transitionGeneration
+        val size = preparedExpandedSize
+        val resized = onResizeWindow(size.width, size.height, "expand-start")
+        if (resized && generation == transitionGeneration && preparingExpansion && canExpand) {
+            expandedWindowReady = true
+            expanded = true
+            preparingExpansion = false
+        } else if (generation == transitionGeneration) {
+            preparingExpansion = false
+        }
+    }
+
+    // Cancellation plus a generation check prevents stale collapse completion from shrinking.
+    LaunchedEffect(transitionGeneration, expanded, preparingExpansion, expandedWindowReady) {
+        if (expanded || preparingExpansion || !expandedWindowReady) return@LaunchedEffect
+        val generation = transitionGeneration
+        snapshotFlow { !contentTransition.currentState && !contentTransition.isRunning }
+            .first { it }
+        withFrameNanos { }
+        if (generation == transitionGeneration && !expanded && !preparingExpansion) {
+            val size = latestIslandSize.value
+            if (size.width > 0 && size.height > 0) {
+                onResizeWindow(size.width, size.height, "collapse-complete")
+            }
+            expandedWindowReady = false
+        }
+    }
+
+    // Only a newly measured stable endpoint may update bounds. Do not key this on
+    // isRunning: that can apply the previous endpoint before final layout reports its size.
+    LaunchedEffect(stableIslandSize) {
+        val size = stableIslandSize
+        if (size.width > 0 && size.height > 0) {
+            onResizeWindow(size.width, size.height, "stable-content")
+        }
     }
 
     val density = LocalDensity.current
@@ -142,11 +214,19 @@ fun DynamicIslandRoot(container: AppContainer) {
                 color = IslandBlack,
                 contentColor = TextPrimary,
                 shape = RoundedCornerShape(28.dp),
-                shadowElevation = 12.dp,
+                shadowElevation = 0.dp,
                 tonalElevation = 0.dp,
                 modifier = Modifier
                     .widthIn(max = panelWidth)
                     .graphicsLayer { translationX = dragX.value }
+                    .onSizeChanged { size ->
+                        latestIslandSize.value = size
+                        if (!contentTransition.isRunning && !preparingExpansion &&
+                            stableIslandSize != size
+                        ) {
+                            stableIslandSize = size
+                        }
+                    }
                     .pointerInput(canExpand) {
                         if (!canExpand) return@pointerInput
                         detectHorizontalDragGestures(
@@ -174,18 +254,29 @@ fun DynamicIslandRoot(container: AppContainer) {
                         indication = null,
                         enabled = canExpand
                     ) {
-                        expanded = !expanded
+                        transitionGeneration++
+                        when {
+                            expanded -> expanded = false
+                            preparingExpansion -> {
+                                preparingExpansion = false
+                                preparedExpandedSize = IntSize.Zero
+                            }
+                            expandedWindowReady -> expanded = true
+                            canExpand -> {
+                                preparedExpandedSize = IntSize.Zero
+                                preparingExpansion = true
+                            }
+                        }
                     }
             ) {
-                AnimatedContent(
-                    targetState = expanded && canExpand,
+                contentTransition.AnimatedContent(
                     transitionSpec = {
                         fadeIn(tween(120, delayMillis = 20)) togetherWith fadeOut(tween(90)) using
                             SizeTransform(clip = false) { _, _ ->
-                                spring(dampingRatio = 0.72f, stiffness = 420f)
+                                spring(dampingRatio = 0.8f, stiffness = 280f)
                             }
                     },
-                    label = "island-expanded-content"
+                    contentAlignment = Alignment.TopCenter
                 ) { isExpanded ->
                     if (isExpanded) {
                         ExpandedContent(container, state, artwork, settings, panelWidth)
@@ -194,6 +285,58 @@ fun DynamicIslandRoot(container: AppContainer) {
                     }
                 }
             }
+
+            if (preparingExpansion) {
+                ExpandedContentPremeasure(
+                    container = container,
+                    state = state,
+                    artwork = artwork,
+                    settings = settings,
+                    width = panelWidth,
+                    maxHeight = configuration.screenHeightDp.dp,
+                    onMeasured = { preparedExpandedSize = it }
+                )
+            }
+        }
+    }
+}
+
+private class IslandSizeHolder(var value: IntSize = IntSize.Zero)
+
+/** Measures expanded content without allowing the parent overlay to grow. */
+@Composable
+private fun ExpandedContentPremeasure(
+    container: AppContainer,
+    state: IslandUiState,
+    artwork: ImageBitmap?,
+    settings: IslandSettingsState,
+    width: Dp,
+    maxHeight: Dp,
+    onMeasured: (IntSize) -> Unit
+) {
+    val density = LocalDensity.current
+    val widthPx = with(density) { width.roundToPx() }
+    val maxHeightPx = with(density) { maxHeight.roundToPx() }
+    SubcomposeLayout { constraints ->
+        val expanded = subcompose("expanded-content-premeasure") {
+            Box(
+                Modifier
+                    .graphicsLayer { alpha = 0f }
+                    .onSizeChanged(onMeasured)
+            ) {
+                ExpandedContent(container, state, artwork, settings, width)
+            }
+        }.single().measure(
+            Constraints(
+                minWidth = widthPx,
+                maxWidth = widthPx,
+                minHeight = 0,
+                maxHeight = maxHeightPx
+            )
+        )
+        layout(constraints.minWidth, constraints.minHeight) {
+            // The premeasured subtree remains completely outside the current window bounds.
+            expanded.place(-expanded.width, 0)
         }
     }
 }
@@ -268,8 +411,6 @@ private fun CollapsedMedia(
     settings: IslandSettingsState,
     headsUp: AppNotificationItem?
 ) {
-    val nowMs by container.nowElapsedMs.collectAsState()
-    val lyrics = liveLyrics(media, nowMs)
     Row(
         modifier = Modifier.height(40.dp).padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -287,51 +428,73 @@ private fun CollapsedMedia(
                 item = headsUp,
                 modifier = Modifier.weight(1f, fill = false).widthIn(max = 190.dp)
             )
-            lyrics is LyricsUiState.Active -> CollapsedLyricLine(
-                active = lyrics,
-                positionMs = PositionResolver.resolve(media.snapshot, nowMs),
-                wordSyncEnabled = settings.wordSyncEnabled,
-                fontSize = 12.sp,
-                modifier = Modifier.weight(1f, fill = false).widthIn(max = 172.dp)
+            else -> CollapsedMediaTickerLabel(
+                container = container,
+                media = media,
+                settings = settings,
+                modifier = Modifier.weight(1f, fill = false).widthIn(max = 180.dp)
             )
-            else -> {
-                val title = media.snapshot.title.ifBlank { "再生中" }
-                val artist = media.snapshot.artist
-                Text(
-                    text = if (artist.isBlank()) title else "$title — $artist",
-                    color = TextPrimary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false).widthIn(max = 180.dp)
-                )
-            }
         }
     }
 }
 
 @Composable
-private fun CollapsedTimer(container: AppContainer, timer: IslandContent.Timer) {
+private fun CollapsedMediaTickerLabel(
+    container: AppContainer,
+    media: IslandContent.Media,
+    settings: IslandSettingsState,
+    modifier: Modifier
+) {
     val nowMs by container.nowElapsedMs.collectAsState()
-    val remaining = timerRemaining(timer, nowMs)
+    val lyrics = liveLyrics(media, nowMs)
+    if (lyrics is LyricsUiState.Active) {
+        CollapsedLyricLine(
+            active = lyrics,
+            positionMs = PositionResolver.resolve(media.snapshot, nowMs),
+            wordSyncEnabled = settings.wordSyncEnabled,
+            fontSize = 12.sp,
+            modifier = modifier.widthIn(max = 172.dp)
+        )
+    } else {
+        val title = media.snapshot.title.ifBlank { "再生中" }
+        val artist = media.snapshot.artist
+        Text(
+            text = if (artist.isBlank()) title else "$title — $artist",
+            color = TextPrimary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = modifier
+        )
+    }
+}
+
+@Composable
+private fun CollapsedTimer(container: AppContainer, timer: IslandContent.Timer) {
     Row(
         modifier = Modifier.height(40.dp).padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(7.dp)
     ) {
         Text(text = "⏱", color = Color(0xFFFFB74D), fontSize = 13.sp)
-        Text(
-            text = formatDuration(remaining, alwaysShowHours = false),
-            color = TextPrimary,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Bold,
-            fontFamily = FontFamily.Monospace
-        )
+        CollapsedTimerValue(container, timer)
         if (timer.isCountUp) {
             Text(text = "経過", color = TextMuted, fontSize = 9.sp)
         }
     }
+}
+
+@Composable
+private fun CollapsedTimerValue(container: AppContainer, timer: IslandContent.Timer) {
+    val nowMs by container.nowElapsedMs.collectAsState()
+    Text(
+        text = formatDuration(timerRemaining(timer, nowMs), alwaysShowHours = false),
+        color = TextPrimary,
+        fontSize = 14.sp,
+        fontWeight = FontWeight.Bold,
+        fontFamily = FontFamily.Monospace
+    )
 }
 
 @Composable
@@ -474,7 +637,6 @@ private fun ExpandedMedia(
     artwork: ImageBitmap?,
     settings: IslandSettingsState
 ) {
-    val nowMs by container.nowElapsedMs.collectAsState()
     val snapshot = media.snapshot
     val actions = media.actions
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -519,55 +681,11 @@ private fun ExpandedMedia(
             )
         }
 
-        val lyrics = liveLyrics(media, nowMs)
-        if (lyrics is LyricsUiState.Active) {
-            val position = PositionResolver.resolve(snapshot, nowMs)
-            LyricsView(
-                active = lyrics,
-                positionMs = position,
-                wordSyncEnabled = settings.wordSyncEnabled,
-                maxVisibleLines = settings.maxVisibleLines,
-                fontSize = settings.fontSizeSp.sp,
-                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)
-            )
+        if (media.lyricsUiState is LyricsUiState.Active) {
+            ExpandedMediaLyrics(container, media, settings)
         }
 
-        val duration = snapshot.durationMs.coerceAtLeast(1L)
-        val position = PositionResolver.resolve(snapshot, nowMs).coerceIn(0L, duration)
-        var dragValue by remember(snapshot.track.key) { mutableStateOf<Float?>(null) }
-        val fraction = dragValue ?: (position.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
-        Slider(
-            value = fraction,
-            onValueChange = { dragValue = it },
-            onValueChangeFinished = {
-                dragValue?.let { container.seekTo((it * duration).toLong()) }
-                dragValue = null
-            },
-            enabled = actions.canSeek,
-            colors = SliderDefaults.colors(
-                thumbColor = Color.White,
-                activeTrackColor = AccentBlue,
-                inactiveTrackColor = Color(0xFF2E313B),
-                disabledThumbColor = Color(0xFF8A8F9B),
-                disabledActiveTrackColor = Color(0xFF4D5361),
-                disabledInactiveTrackColor = Color(0xFF23252D)
-            ),
-            modifier = Modifier.fillMaxWidth()
-        )
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(
-                text = formatTime(position),
-                color = TextMuted,
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace
-            )
-            Text(
-                text = formatTime(snapshot.durationMs),
-                color = TextMuted,
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace
-            )
-        }
+        ExpandedPlaybackProgress(container, snapshot, actions)
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -592,9 +710,72 @@ private fun ExpandedMedia(
 }
 
 @Composable
-private fun ExpandedTimer(container: AppContainer, timer: IslandContent.Timer) {
+private fun ExpandedMediaLyrics(
+    container: AppContainer,
+    media: IslandContent.Media,
+    settings: IslandSettingsState
+) {
     val nowMs by container.nowElapsedMs.collectAsState()
-    val remaining = timerRemaining(timer, nowMs)
+    val lyrics = liveLyrics(media, nowMs)
+    if (lyrics is LyricsUiState.Active) {
+        LyricsView(
+            active = lyrics,
+            positionMs = PositionResolver.resolve(media.snapshot, nowMs),
+            wordSyncEnabled = settings.wordSyncEnabled,
+            maxVisibleLines = settings.maxVisibleLines,
+            fontSize = settings.fontSizeSp.sp,
+            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)
+        )
+    }
+}
+
+@Composable
+private fun ExpandedPlaybackProgress(
+    container: AppContainer,
+    snapshot: jp.co.kosku.dynamicisland.lyrics.model.MediaSnapshot,
+    actions: jp.co.kosku.dynamicisland.domain.model.MediaActions
+) {
+    val nowMs by container.nowElapsedMs.collectAsState()
+    val duration = snapshot.durationMs.coerceAtLeast(1L)
+    val position = PositionResolver.resolve(snapshot, nowMs).coerceIn(0L, duration)
+    var dragValue by remember(snapshot.track.key) { mutableStateOf<Float?>(null) }
+    val fraction = dragValue ?: (position.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+    Slider(
+        value = fraction,
+        onValueChange = { dragValue = it },
+        onValueChangeFinished = {
+            dragValue?.let { container.seekTo((it * duration).toLong()) }
+            dragValue = null
+        },
+        enabled = actions.canSeek,
+        colors = SliderDefaults.colors(
+            thumbColor = Color.White,
+            activeTrackColor = AccentBlue,
+            inactiveTrackColor = Color(0xFF2E313B),
+            disabledThumbColor = Color(0xFF8A8F9B),
+            disabledActiveTrackColor = Color(0xFF4D5361),
+            disabledInactiveTrackColor = Color(0xFF23252D)
+        ),
+        modifier = Modifier.fillMaxWidth()
+    )
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(
+            text = formatTime(position),
+            color = TextMuted,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace
+        )
+        Text(
+            text = formatTime(snapshot.durationMs),
+            color = TextMuted,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace
+        )
+    }
+}
+
+@Composable
+private fun ExpandedTimer(container: AppContainer, timer: IslandContent.Timer) {
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -612,13 +793,7 @@ private fun ExpandedTimer(container: AppContainer, timer: IslandContent.Timer) {
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Text(text = "⏱", color = Color(0xFFFFB74D), fontSize = 20.sp)
-            Text(
-                text = formatDuration(remaining, alwaysShowHours = true),
-                color = TextPrimary,
-                fontSize = 34.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace
-            )
+            ExpandedTimerValue(container, timer)
         }
         if (timer.isCountUp) {
             Text(text = "経過時間", color = TextMuted, fontSize = 10.sp)
@@ -636,6 +811,18 @@ private fun ExpandedTimer(container: AppContainer, timer: IslandContent.Timer) {
             }
         }
     }
+}
+
+@Composable
+private fun ExpandedTimerValue(container: AppContainer, timer: IslandContent.Timer) {
+    val nowMs by container.nowElapsedMs.collectAsState()
+    Text(
+        text = formatDuration(timerRemaining(timer, nowMs), alwaysShowHours = true),
+        color = TextPrimary,
+        fontSize = 34.sp,
+        fontWeight = FontWeight.Bold,
+        fontFamily = FontFamily.Monospace
+    )
 }
 
 @Composable
@@ -705,58 +892,8 @@ private fun SecondaryRow(
     artwork: ImageBitmap?
 ) {
     when (content) {
-        is IslandContent.Media -> {
-            val nowMs by container.nowElapsedMs.collectAsState()
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                ArtworkCircle(artwork, 20.dp)
-                Text(
-                    text = listOf(
-                        content.snapshot.title.ifBlank { "再生中" },
-                        content.snapshot.artist
-                    ).filter { it.isNotBlank() }.joinToString(" · "),
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    text = formatTime(PositionResolver.resolve(content.snapshot, nowMs)),
-                    color = TextMuted,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace
-                )
-            }
-        }
-        is IslandContent.Timer -> {
-            val nowMs by container.nowElapsedMs.collectAsState()
-            val remaining = timerRemaining(content, nowMs)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(text = "⏱", color = Color(0xFFFFB74D), fontSize = 11.sp)
-                Text(
-                    text = content.title,
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    text = formatDuration(remaining, alwaysShowHours = false),
-                    color = TextPrimary,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace
-                )
-            }
-        }
+        is IslandContent.Media -> SecondaryMediaRow(container, content, artwork)
+        is IslandContent.Timer -> SecondaryTimerRow(container, content)
         is IslandContent.Notifications -> Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -775,6 +912,65 @@ private fun SecondaryRow(
             Text(text = "（優先度: 低）", color = Color(0xFF5F6673), fontSize = 9.sp)
         }
         is IslandContent.Idle -> Unit
+    }
+}
+
+@Composable
+private fun SecondaryMediaRow(
+    container: AppContainer,
+    media: IslandContent.Media,
+    artwork: ImageBitmap?
+) {
+    val nowMs by container.nowElapsedMs.collectAsState()
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        ArtworkCircle(artwork, 20.dp)
+        Text(
+            text = listOf(
+                media.snapshot.title.ifBlank { "再生中" },
+                media.snapshot.artist
+            ).filter { it.isNotBlank() }.joinToString(" · "),
+            color = TextSecondary,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = formatTime(PositionResolver.resolve(media.snapshot, nowMs)),
+            color = TextMuted,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace
+        )
+    }
+}
+
+@Composable
+private fun SecondaryTimerRow(container: AppContainer, timer: IslandContent.Timer) {
+    val nowMs by container.nowElapsedMs.collectAsState()
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(text = "⏱", color = Color(0xFFFFB74D), fontSize = 11.sp)
+        Text(
+            text = timer.title,
+            color = TextSecondary,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = formatDuration(timerRemaining(timer, nowMs), alwaysShowHours = false),
+            color = TextPrimary,
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace
+        )
     }
 }
 

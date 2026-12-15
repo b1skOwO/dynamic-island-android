@@ -20,6 +20,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
+data class LyricsLookupDiagnostic(
+    val title: String,
+    val artist: String,
+    val providerSummary: String,
+    val elapsedMs: Long,
+    val occurredAtMs: Long = System.currentTimeMillis()
+)
+
 /** Non-blocking lyrics lookup facade. Results are always checked against the current identity/generation. */
 class LyricsLookupService(
     private val scope: CoroutineScope,
@@ -34,6 +42,12 @@ class LyricsLookupService(
     private val providers = providers.sortedBy { it.priority }
     private val _state = MutableStateFlow<LookupState>(LookupState.Idle)
     val state: StateFlow<LookupState> = _state.asStateFlow()
+    private val _diagnostics = MutableStateFlow<List<LyricsLookupDiagnostic>>(emptyList())
+    val diagnostics: StateFlow<List<LyricsLookupDiagnostic>> = _diagnostics.asStateFlow()
+    private val _petitLyricsSuspectedUnavailable = MutableStateFlow(false)
+    val petitLyricsSuspectedUnavailable: StateFlow<Boolean> = _petitLyricsSuspectedUnavailable.asStateFlow()
+    private val diagnosticsLock = Any()
+    private var consecutivePetitLyricsNoSongs = 0
     private var generation = 0L
     private var activeJob: Job? = null
     private var currentIdentity: String? = null
@@ -101,7 +115,8 @@ class LyricsLookupService(
 
     private suspend fun performLookup(track: LyricsTrack, identity: String, myGeneration: Long) {
         if (!isCurrent(identity, myGeneration)) return
-        lastAttemptAtMs = clock.nowMs()
+        val lookupStartedAtMs = clock.nowMs()
+        lastAttemptAtMs = lookupStartedAtMs
         val cached = providers.associate { it.id to cache.get(it.id, identity) }
         val cachedSynced = cached.values.filterIsInstance<FetchResult.Found>().firstOrNull { it.lyrics.isSynced }
         if (cachedSynced != null) {
@@ -166,11 +181,15 @@ class LyricsLookupService(
                     val providerId = providerIdOf(result)
                     cache.put(providerId, identity, result)
                     exhaustedRetryKeys.remove(identity to providerId)
+                    if (result is FetchResult.Miss) {
+                        result.retryAfterMs?.let { rateLimiter.blockFor(providerId, it) }
+                    }
                 }
                 is FetchResult.Failed -> Unit
             }
         }
         if (!isCurrent(identity, myGeneration)) return
+        recordDiagnostic(track, outcome.results, (clock.nowMs() - lookupStartedAtMs).coerceAtLeast(0L))
         val best = outcome.best
         _state.value = when {
             best != null -> LookupState.Found(identity, best.lyrics)
@@ -205,6 +224,41 @@ class LyricsLookupService(
         is FetchResult.Failed -> result.providerId
     }
 
+    private fun recordDiagnostic(track: LyricsTrack, results: List<FetchResult>, elapsedMs: Long) {
+        val petitResult = results.lastOrNull { providerIdOf(it) == PETITLYRICS_PROVIDER_ID }
+        synchronized(diagnosticsLock) {
+            when (petitResult) {
+                is FetchResult.Miss -> {
+                    consecutivePetitLyricsNoSongs =
+                        if (petitResult.reason == "NoSongs") consecutivePetitLyricsNoSongs + 1 else 0
+                }
+                is FetchResult.Found -> consecutivePetitLyricsNoSongs = 0
+                is FetchResult.Failed -> {
+                    if (petitResult.error !in SYNTHETIC_RACE_FAILURES) consecutivePetitLyricsNoSongs = 0
+                }
+                null -> Unit
+            }
+            _petitLyricsSuspectedUnavailable.value =
+                consecutivePetitLyricsNoSongs >= PETITLYRICS_EMPTY_RESPONSE_THRESHOLD
+            val details = results.joinToString(" / ") { result ->
+                val name = providerIdOf(result)
+                val status = when (result) {
+                    is FetchResult.Found -> "found"
+                    is FetchResult.Miss -> "miss:${result.reason}"
+                    is FetchResult.Failed -> "failed:${result.error.take(48)}"
+                }
+                "$name=$status"
+            }
+            val record = LyricsLookupDiagnostic(
+                title = track.title,
+                artist = track.artist,
+                providerSummary = details.ifBlank { "no provider response" },
+                elapsedMs = elapsedMs
+            )
+            _diagnostics.value = (_diagnostics.value + record).takeLast(MAX_DIAGNOSTICS)
+        }
+    }
+
     fun close() {
         closed = true
         generation += 1
@@ -235,9 +289,14 @@ class LyricsLookupService(
 
     companion object {
         const val DEFAULT_SETTLE_MS = 2_000L
-        const val DEFAULT_PROVIDER_TIMEOUT_MS = 8_000L
+        // A provider may use up to 15s, but LyricsLookupRace's 12s global deadline cancels first.
+        const val DEFAULT_PROVIDER_TIMEOUT_MS = 15_000L
         const val INVALID_METADATA_IDENTITY = "invalid-metadata"
         const val MIN_RETRY_COOLDOWN_MS = 10_000L
+        const val MAX_DIAGNOSTICS = 20
+        const val PETITLYRICS_EMPTY_RESPONSE_THRESHOLD = 3
+        const val PETITLYRICS_PROVIDER_ID = "petitlyrics"
+        private val SYNTHETIC_RACE_FAILURES = setOf("Deadline", "GraceExpired", "Cancelled")
         val RETRY_DELAYS_MS = longArrayOf(500L)
     }
 }

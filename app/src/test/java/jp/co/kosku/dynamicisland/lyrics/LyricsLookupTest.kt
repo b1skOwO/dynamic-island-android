@@ -14,6 +14,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -220,6 +221,47 @@ class LyricsLookupTest {
     }
 
     @Test
+    fun retryAfterBlocksOnlyThatProviderAndAnotherProviderCanWin() = runTest {
+        val limiter = ProviderRateLimiter(testClock(this), enabled = false)
+        val petit = FakeProvider("petitlyrics", priority = 0) {
+            FetchResult.Miss("petitlyrics", "RateLimited", retryAfterMs = 30_000L)
+        }
+        val lrclib = FakeProvider("lrclib", priority = 1) { found("lrclib", lines(10_000, textPrefix = "lrc")) }
+        val lookup = service(this, listOf(petit, lrclib), limiter = limiter)
+
+        lookup.update(snapshot(title = "Cooldown fallback"))
+        advanceUntilIdle()
+
+        val state = lookup.state.value as LookupState.Found
+        assertEquals("lrc0", state.lyrics.syncedLines.first().text)
+        assertFalse("Retry-After blocks only PetitLyrics", limiter.tryAcquire("petitlyrics"))
+        assertTrue(limiter.tryAcquire("lrclib"))
+        assertTrue(lookup.diagnostics.value.single().providerSummary.contains("petitlyrics=miss:RateLimited"))
+        advanceTimeBy(30_000L)
+        assertTrue("PetitLyrics becomes available after Retry-After", limiter.tryAcquire("petitlyrics"))
+        lookup.close()
+    }
+
+    @Test
+    fun consecutivePetitLyricsNoSongsRaisesWarningAndHistoryIsCappedAtTwenty() = runTest {
+        val petit = FakeProvider("petitlyrics") {
+            FetchResult.Miss("petitlyrics", "NoSongs")
+        }
+        val lookup = service(this, listOf(petit))
+
+        repeat(21) { index ->
+            lookup.update(snapshot(title = "Empty track ${index + 1}"))
+            advanceUntilIdle()
+        }
+
+        assertTrue(lookup.petitLyricsSuspectedUnavailable.value)
+        assertEquals(20, lookup.diagnostics.value.size)
+        assertEquals("Empty track 2", lookup.diagnostics.value.first().title)
+        assertTrue(lookup.diagnostics.value.last().providerSummary.contains("petitlyrics=miss:NoSongs"))
+        lookup.close()
+    }
+
+    @Test
     fun defaultRateLimiterAllowsBurstTenThenRefillsHalfPerSecond() {
         var now = 0L
         val limiter = ProviderRateLimiter({ now }, burst = 10.0, refillPerSecond = 0.5)
@@ -245,6 +287,34 @@ class LyricsLookupTest {
         limiter.setEnabled(true)
         assertTrue("re-enabled limiter starts with a fresh bucket", limiter.tryAcquire("p"))
         assertTrue(!limiter.tryAcquire("p"))
+    }
+
+    @Test
+    fun petitLyricsMinimumIntervalSurvivesLimiterOffAndTrackChange() = runTest {
+        val calls = IntArray(1)
+        val limiter = ProviderRateLimiter(testClock(this), enabled = true)
+        limiter.setMinimumIntervalMs("petitlyrics", 30_000L)
+        limiter.setEnabled(false)
+        val provider = FakeProvider("petitlyrics", counter = calls) {
+            found("petitlyrics", lines(10_000))
+        }
+        val lookup = service(this, listOf(provider), limiter = limiter)
+
+        lookup.update(snapshot(title = "Petit first"))
+        advanceUntilIdle()
+        assertEquals(1, calls[0])
+
+        lookup.update(snapshot(title = "Petit second"))
+        advanceUntilIdle()
+        assertEquals("the hard floor applies across tracks even with limiter OFF", 1, calls[0])
+        assertTrue(lookup.state.value is LookupState.Failed)
+
+        advanceTimeBy(28_000L) // first request was at 2s; 30s have now elapsed
+        lookup.update(snapshot(title = "Petit second"))
+        advanceUntilIdle()
+        assertEquals("the next track is allowed at the 30s boundary", 2, calls[0])
+        assertTrue(lookup.state.value is LookupState.Found)
+        lookup.close()
     }
 
     @Test

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<response>
+  <songs>
+    <song>
+      <title>Song</title>
+      <artist>Artist</artist>
+      <album>Album</album>
+      <duration>180000</duration>
+      <lyricsType>1</lyricsType>
+      <lyricsData>WzAwOjAwLjAwXeOBk+OCk+OBq+OBoeOBrwpbMDA6MDEuMjBd44GV44KI44GG44Gq44KJ</lyricsData>
+    </song>
+  </songs>
+</response>

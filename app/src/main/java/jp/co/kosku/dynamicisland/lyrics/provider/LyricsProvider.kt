@@ -12,6 +12,7 @@ import jp.co.kosku.dynamicisland.lyrics.ranking.LyricsCandidate
 import jp.co.kosku.dynamicisland.lyrics.ranking.LyricsRanker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -19,6 +20,9 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.roundToLong
 
 /** A lyrics source safe to call from a background coroutine. */
@@ -32,33 +36,66 @@ interface LyricsProvider {
 /** HTTP client indirection so providers are testable without a network. */
 fun interface LyricsHttpClient {
     suspend fun get(url: String, headers: Map<String, String>): HttpResponse
+    /** Optional form POST; legacy GET-only fakes remain source-compatible. */
+    suspend fun postForm(url: String, headers: Map<String, String>, form: Map<String, String>): HttpResponse =
+        throw UnsupportedOperationException("HTTP POST is not supported by this client")
 }
 
-data class HttpResponse(val statusCode: Int, val body: String)
+data class HttpResponse(
+    val statusCode: Int,
+    val body: String,
+    val headers: Map<String, String> = emptyMap()
+)
 
 /** Minimal HttpURLConnection implementation (no extra dependency). */
 class UrlConnectionHttpClient(
     private val connectTimeoutMs: Int = 6_000,
-    private val readTimeoutMs: Int = 8_000,
+    private val readTimeoutMs: Int = 15_000,
     private val userAgent: String = "DynamicIslandAndroid/1.0 (jp.co.kosku.dynamicisland)"
 ) : LyricsHttpClient {
-    override suspend fun get(url: String, headers: Map<String, String>): HttpResponse = withContext(Dispatchers.IO) {
-        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = connectTimeoutMs
-            readTimeout = readTimeoutMs
-            setRequestProperty("User-Agent", userAgent)
-            setRequestProperty("Accept", "application/json")
-            headers.forEach { (key, value) -> setRequestProperty(key, value) }
-        }
+    override suspend fun get(url: String, headers: Map<String, String>): HttpResponse =
+        execute("GET", url, headers, null)
+
+    override suspend fun postForm(
+        url: String,
+        headers: Map<String, String>,
+        form: Map<String, String>
+    ): HttpResponse = execute("POST", url, headers, encodeForm(form))
+
+    private suspend fun execute(
+        method: String,
+        url: String,
+        headers: Map<String, String>,
+        body: ByteArray?
+    ): HttpResponse = withContext(Dispatchers.IO) {
+        val connection = URL(url).openConnection() as HttpURLConnection
         try {
+            connection.requestMethod = method
+            connection.connectTimeout = connectTimeoutMs
+            connection.readTimeout = readTimeoutMs
+            connection.setRequestProperty("User-Agent", userAgent)
+            connection.setRequestProperty("Accept", "application/json")
+            if (body != null) {
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+            }
+            headers.forEach { (key, value) -> connection.setRequestProperty(key, value) }
+            if (body != null) connection.outputStream.use { it.write(body) }
+
             val status = connection.responseCode
             val stream = if (status in 200..299) connection.inputStream else connection.errorStream
-            HttpResponse(status, stream?.use(::readLimited).orEmpty())
+            val responseHeaders = connection.headerFields.entries.mapNotNull { (key, values) ->
+                key?.let { it to values.orEmpty().joinToString(",") }
+            }.toMap()
+            HttpResponse(status, stream?.use(::readLimited).orEmpty(), responseHeaders)
         } finally {
             connection.disconnect()
         }
     }
+
+    private fun encodeForm(form: Map<String, String>): ByteArray = form.entries.joinToString("&") { (key, value) ->
+        "${URLEncoder.encode(key, Charsets.UTF_8.name())}=${URLEncoder.encode(value, Charsets.UTF_8.name())}"
+    }.toByteArray(Charsets.UTF_8)
 
     private fun readLimited(stream: java.io.InputStream): String {
         val out = ByteArrayOutputStream()
@@ -74,31 +111,34 @@ class UrlConnectionHttpClient(
         return out.toString(Charsets.UTF_8.name())
     }
 
-    companion object { const val MAX_BODY_BYTES = 2 * 1024 * 1024 }
+    companion object { const val MAX_BODY_BYTES = 8 * 1024 * 1024 }
 }
 
 /** LRCLIB exact lookup followed by a ranked search fallback. */
 class LrcLibProvider(
     private val httpClient: LyricsHttpClient = UrlConnectionHttpClient(),
-    override val priority: Int = 0,
+    override val priority: Int = 1,
     private val baseUrl: String = "https://lrclib.net/api/get",
-    private val searchUrl: String = "https://lrclib.net/api/search"
+    private val searchUrl: String = "https://lrclib.net/api/search",
+    private val interRequestDelayMs: Long = REQUEST_SPACING_MS
 ) : LyricsProvider {
     override val id: String = "lrclib"
 
     override suspend fun fetch(track: LyricsTrack): FetchResult {
         if (track.title.isBlank() || track.artist.isBlank()) return FetchResult.Miss(id, "EmptyMetadata")
-        val firstDirect = fetchExact(track)
+        val requests = RequestSequence(httpClient, interRequestDelayMs)
+        val firstDirect = fetchExact(track, requests)
+        if (firstDirect is FetchResult.Miss && firstDirect.reason == "RateLimited") return firstDirect
         val direct = if (firstDirect is FetchResult.Miss && track.album.isNotBlank()) {
-            fetchExact(track.copy(album = ""))
-        } else {
-            firstDirect
-        }
+            fetchExact(track.copy(album = ""), requests)
+        } else firstDirect
+        if (direct is FetchResult.Miss && direct.reason == "RateLimited") return direct
         val directFound = direct as? FetchResult.Found
         if (directFound?.lyrics?.isSynced == true) return directFound
         if (direct is FetchResult.Miss && direct.reason == "Instrumental") return direct
 
-        val searched = fetchSearch(track)
+        val searched = fetchSearch(track, requests)
+        if (searched is FetchResult.Miss && searched.reason == "RateLimited") return searched
         val searchFound = searched as? FetchResult.Found
         if (searchFound?.lyrics?.isSynced == true) return searchFound
         if (searchFound != null) return searchFound
@@ -110,7 +150,7 @@ class LrcLibProvider(
         }
     }
 
-    private suspend fun fetchExact(track: LyricsTrack): FetchResult {
+    private suspend fun fetchExact(track: LyricsTrack, requests: RequestSequence): FetchResult {
         val durationSec = if (track.durationMs > 0L) (track.durationMs / 1000.0).roundToLong() else 0L
         val url = buildString {
             append(baseUrl)
@@ -120,31 +160,63 @@ class LrcLibProvider(
             if (durationSec > 0L) append("&duration=").append(durationSec)
         }
         val response = try {
-            httpClient.get(url, emptyMap())
+            requests.get(url)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             return FetchResult.Failed(id, "Http:${error.message ?: error.javaClass.simpleName}")
         }
         if (response.statusCode == 404) return FetchResult.Miss(id, "NotFound")
+        if (response.statusCode == 429) return FetchResult.Miss(id, "RateLimited", parseRetryAfter(response.headers))
         if (response.statusCode !in 200..299) return FetchResult.Failed(id, "Http${response.statusCode}")
         if (response.body.isBlank()) return FetchResult.Miss(id, "EmptyBody")
         return parseObject(response.body)
     }
 
-    private suspend fun fetchSearch(track: LyricsTrack): FetchResult {
+    private suspend fun fetchSearch(track: LyricsTrack, requests: RequestSequence): FetchResult {
         val query = listOf(track.title, track.artist)
             .joinToString(" ") { LyricsTrack.normalizeMusicIdentity(it) }
             .trim()
         if (query.isBlank()) return FetchResult.Miss(id, "EmptyQuery")
+        val urls = listOf(
+            "$searchUrl?q=${encode(query)}",
+            "$searchUrl?track_name=${encode(track.title.trim())}&artist_name=${encode(track.artist.trim())}",
+            "$searchUrl?q=${encode(track.title.trim())}"
+        ).distinct()
+        var bestPlain: FetchResult.Found? = null
+        var lastMiss: FetchResult = FetchResult.Miss(id, "NoSearchResults")
+        var lastFailed: FetchResult.Failed? = null
+        for (url in urls) {
+            val result = fetchSearchUrl(url, track, requests)
+            when (result) {
+                is FetchResult.Found -> {
+                    if (result.lyrics.isSynced) return result
+                    if (bestPlain == null) bestPlain = result
+                }
+                is FetchResult.Miss -> {
+                    if (result.reason == "RateLimited") return result
+                    lastMiss = result
+                }
+                is FetchResult.Failed -> lastFailed = result
+            }
+        }
+        return bestPlain ?: lastFailed ?: lastMiss
+    }
+
+    private suspend fun fetchSearchUrl(
+        url: String,
+        track: LyricsTrack,
+        requests: RequestSequence
+    ): FetchResult {
         val response = try {
-            httpClient.get("$searchUrl?q=${encode(query)}", emptyMap())
+            requests.get(url)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             return FetchResult.Failed(id, "SearchHttp:${error.message ?: error.javaClass.simpleName}")
         }
         if (response.statusCode == 404) return FetchResult.Miss(id, "SearchNotFound")
+        if (response.statusCode == 429) return FetchResult.Miss(id, "RateLimited", parseRetryAfter(response.headers))
         if (response.statusCode !in 200..299) return FetchResult.Failed(id, "SearchHttp${response.statusCode}")
         if (response.body.isBlank()) return FetchResult.Miss(id, "EmptySearch")
         return parseSearchResults(response.body, track)
@@ -162,6 +234,9 @@ class LrcLibProvider(
             val parsed = mutableListOf<Pair<LyricsCandidate, FetchResult.Found>>()
             for (index in 0 until array.length()) {
                 val item = array.optJSONObject(index) ?: continue
+                val title = jsonString(item, "trackName") ?: jsonString(item, "track_name") ?: continue
+                val artist = jsonString(item, "artistName") ?: jsonString(item, "artist_name") ?: continue
+                if (!matchesIdentity(track.title, title) || !matchesIdentity(track.artist, artist)) continue
                 val result = parseCandidate(item, fallbackDurationMs = null) as? FetchResult.Found ?: continue
                 parsed += LyricsCandidate(
                     providerId = "$id-$index",
@@ -215,7 +290,68 @@ class LrcLibProvider(
         else -> json.optString(key).takeUnless { it == "null" }
     }
 
+    private fun matchesIdentity(expected: String, candidate: String): Boolean {
+        val left = LyricsTrack.normalizeMusicIdentity(expected).take(256)
+        val right = LyricsTrack.normalizeMusicIdentity(candidate).take(256)
+        if (left.isEmpty() || right.isEmpty()) return false
+        if (left == right) return true
+        if (minOf(left.length, right.length) >= 3 && (left.contains(right) || right.contains(left))) return true
+        val maxLength = maxOf(left.length, right.length)
+        var previous = IntArray(right.length + 1) { it }
+        var current = IntArray(right.length + 1)
+        for (i in left.indices) {
+            current[0] = i + 1
+            for (j in right.indices) {
+                val substitution = previous[j] + if (left[i] == right[j]) 0 else 1
+                current[j + 1] = minOf(previous[j + 1] + 1, current[j] + 1, substitution)
+            }
+            val swap = previous
+            previous = current
+            current = swap
+        }
+        val similarity = 1.0 - previous[right.length].toDouble() / maxLength.toDouble()
+        return similarity >= MIN_IDENTITY_SIMILARITY
+    }
+
+    private fun parseRetryAfter(headers: Map<String, String>): Long? {
+        val raw = headers.entries.firstOrNull { it.key.equals("Retry-After", ignoreCase = true) }
+            ?.value?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        raw.toLongOrNull()?.let { seconds ->
+            val safe = seconds.coerceAtLeast(0L)
+            return if (safe > Long.MAX_VALUE / 1000L) Long.MAX_VALUE else safe * 1000L
+        }
+        return try {
+            val format = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US)
+            format.timeZone = TimeZone.getTimeZone("GMT")
+            (format.parse(raw)?.time ?: return null).minus(System.currentTimeMillis()).coerceAtLeast(0L)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun encode(value: String): String = URLEncoder.encode(value, Charsets.UTF_8.name())
+
+    private class RequestSequence(
+        private val client: LyricsHttpClient,
+        private val spacingMs: Long
+    ) {
+        private var hasRequested = false
+        private val headers = mapOf(
+            "Accept" to "application/json",
+            "User-Agent" to "DynamicIslandAndroid/1.0 (jp.co.kosku.dynamicisland)"
+        )
+
+        suspend fun get(url: String): HttpResponse {
+            if (hasRequested && spacingMs > 0L) delay(spacingMs)
+            hasRequested = true
+            return client.get(url, headers)
+        }
+    }
+
+    companion object {
+        const val REQUEST_SPACING_MS = 250L
+        const val MIN_IDENTITY_SIMILARITY = 0.82
+    }
 }
 
 /** Shared helper so future providers parse the same three formats consistently. */

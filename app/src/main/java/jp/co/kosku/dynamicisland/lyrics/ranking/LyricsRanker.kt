@@ -24,7 +24,7 @@ data class RankedCandidate(
 
 /** Pure, UI-free ranking of provider candidates. */
 object LyricsRanker {
-    const val MAX_DURATION_DELTA_MS = 3_000L
+    const val MAX_DURATION_DELTA_MS = 8_000L
     const val MAX_LAST_LINE_OVERSHOOT_MS = 2_000L
     const val MAX_MEDIAN_GAP_MS = 2_500L
     const val MAX_DRIFT_MS = 1_500L

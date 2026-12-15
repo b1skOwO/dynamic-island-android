@@ -121,6 +121,8 @@ private fun SettingsScreen(container: AppContainer) {
     val settings by container.settings.state.collectAsState()
     val running by container.overlayRunning.collectAsState()
     val islandState by container.islandState.collectAsState()
+    val lyricDiagnostics by container.lyrics.diagnostics.collectAsState()
+    val petitLyricsSuspected by container.lyrics.petitLyricsSuspectedUnavailable.collectAsState()
 
     var overlayGranted by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var listenerGranted by remember { mutableStateOf(isListenerGranted(context)) }
@@ -293,7 +295,7 @@ private fun SettingsScreen(container: AppContainer) {
                     Text("MIUI 自動起動設定を開く", fontSize = 12.sp)
                 }
                 Text(
-                    text = "設定のデフォルト値: 歌詞=ON / 単語同期=ON / タイムアウト=8秒 / キャッシュ=256件 / レート制限=burst 10・0.5 req/s / 新着通知展開=3秒",
+                    text = "設定のデフォルト値: 歌詞=ON / 単語同期=ON / タイムアウト=15秒 / キャッシュ=256件 / レート制限=burst 10・0.5 req/s / 新着通知展開=3秒",
                     fontSize = 10.sp,
                     color = TextMutedColor,
                     lineHeight = 15.sp
@@ -314,7 +316,7 @@ private fun SettingsScreen(container: AppContainer) {
                 )
                 SwitchRow(
                     title = "歌詞を表示",
-                    subtitle = "LRCLIB からタイムスタンプ付き歌詞を取得して同期表示",
+                    subtitle = "PetitLyrics・LRCLIB・NetEaseから歌詞を取得して同期表示",
                     checked = settings.lyricsEnabled,
                     onCheckedChange = { container.settings.setLyricsEnabled(it) }
                 )
@@ -434,7 +436,9 @@ private fun SettingsScreen(container: AppContainer) {
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "・プロバイダー: LRCLIB (https://lrclib.net/api/get) のみ同梱。LyricsProvider を実装して追加できます。\n" +
+                    text = "・プロバイダー: PetitLyrics・LRCLIB・NetEase を同梱し、結果を並列取得します。\n" +
+                        "・採点優先度: PetitLyrics → LRCLIB → NetEase（設定優先順）。NetEaseは非公式APIです。\n" +
+                        "・PetitLyricsは構造化POST APIを使用します。clientAppIdの利用条件とAPIの継続性には不確実さがあります。\n" +
                         "・歌詞は同じ曲 identity (artist / title / album / 曲長秒) が 2 秒継続した場合のみ検索します。\n" +
                         "・通信できない場合や歌詞がない場合は曲名・アーティスト表示にフォールバックします。\n" +
                         "・タイマー detected は通知の chronometer / alarm / stopwatch カテゴリに依存します。\n" +
@@ -443,6 +447,46 @@ private fun SettingsScreen(container: AppContainer) {
                     color = TextSecondaryColor,
                     lineHeight = 17.sp
                 )
+            }
+        }
+
+        Card(colors = CardDefaults.cardColors(containerColor = PanelColor)) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "歌詞検索の診断（直近20件）",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = if (petitLyricsSuspected) {
+                        "PetitLyricsから空の検索応答が続いています。API側の変更またはクライアント識別子の問題が疑われます。"
+                    } else {
+                        "PetitLyricsの連続空応答は検出されていません。"
+                    },
+                    fontSize = 12.sp,
+                    color = if (petitLyricsSuspected) Color(0xFFFFB74D) else TextSecondaryColor,
+                    lineHeight = 17.sp
+                )
+                Text(
+                    text = "履歴はこの端末のメモリ内に最大20件保持し、外部送信しません。",
+                    fontSize = 10.sp,
+                    color = TextMutedColor
+                )
+                if (lyricDiagnostics.isEmpty()) {
+                    Text("検索履歴はありません。", fontSize = 11.sp, color = TextMutedColor)
+                } else {
+                    lyricDiagnostics.asReversed().forEach { item ->
+                        Text(
+                            text = "${item.title} — ${item.artist}（${item.elapsedMs} ms）\n${item.providerSummary}",
+                            fontSize = 11.sp,
+                            color = TextSecondaryColor,
+                            lineHeight = 15.sp
+                        )
+                    }
+                }
             }
         }
     }

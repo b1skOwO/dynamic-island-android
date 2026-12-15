@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<wsy>
+  <line>
+    <linestring>やさしい夜</linestring>
+    <word><starttime>0</starttime><endtime>400</endtime><wordstring>やさしい</wordstring></word>
+    <word><starttime>400</starttime><endtime>900</endtime><wordstring>夜</wordstring></word>
+  </line>
+  <line>
+    <linestring>こんにちは</linestring>
+    <word><starttime>1200</starttime><endtime>1800</endtime><wordstring>こんにちは</wordstring></word>
+  </line>
+</wsy>

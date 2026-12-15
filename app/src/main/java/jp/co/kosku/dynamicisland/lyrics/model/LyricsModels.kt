@@ -34,7 +34,12 @@ sealed interface FetchResult {
         /** Actual provider candidate duration, when supplied by the source. */
         val durationMs: Long? = null
     ) : FetchResult
-    data class Miss(val providerId: String, val reason: String = "NotFound") : FetchResult
+    data class Miss(
+        val providerId: String,
+        val reason: String = "NotFound",
+        /** Server-requested cooldown, used on 429 without retrying this track. */
+        val retryAfterMs: Long? = null
+    ) : FetchResult
     data class Failed(val providerId: String, val error: String) : FetchResult
 }
 

@@ -9,8 +9,8 @@ data class IslandSettingsState(
     val lyricsEnabled: Boolean = true,
     val wordSyncEnabled: Boolean = true,
     val hideWhenIdle: Boolean = false,
-    val providerPriority: List<String> = listOf("lrclib"),
-    val providerTimeoutMs: Long = 8_000L,
+    val providerPriority: List<String> = listOf("petitlyrics", "lrclib", "netease"),
+    val providerTimeoutMs: Long = 15_000L,
     val cacheSize: Int = 256,
     val rateLimitEnabled: Boolean = true,
     val maxVisibleLines: Int = 3,
@@ -37,13 +37,8 @@ class IslandSettings(context: Context) {
         lyricsEnabled = prefs.getBoolean(KEY_LYRICS_ENABLED, true),
         wordSyncEnabled = prefs.getBoolean(KEY_WORD_SYNC, true),
         hideWhenIdle = prefs.getBoolean(KEY_HIDE_WHEN_IDLE, false),
-        providerPriority = prefs.getString(KEY_PROVIDER_PRIORITY, "lrclib")
-            ?.split(',')
-            ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() }
-            ?.ifEmpty { listOf("lrclib") }
-            ?: listOf("lrclib"),
-        providerTimeoutMs = prefs.getLong(KEY_TIMEOUT, 8_000L).coerceIn(2_000L, 20_000L),
+        providerPriority = readProviderPriority(),
+        providerTimeoutMs = prefs.getLong(KEY_TIMEOUT, 15_000L).coerceIn(2_000L, 20_000L),
         cacheSize = prefs.getInt(KEY_CACHE_SIZE, 256).coerceIn(16, 512),
         rateLimitEnabled = prefs.getBoolean(KEY_RATE_LIMIT, true),
         maxVisibleLines = prefs.getInt(KEY_MAX_LINES, 3).coerceIn(1, 5),
@@ -59,6 +54,10 @@ class IslandSettings(context: Context) {
     fun setWordSyncEnabled(enabled: Boolean) = update { it.copy(wordSyncEnabled = enabled) }
     fun setHideWhenIdle(hide: Boolean) = update { it.copy(hideWhenIdle = hide) }
     fun setRateLimitEnabled(enabled: Boolean) = update { it.copy(rateLimitEnabled = enabled) }
+    fun setProviderPriority(priority: List<String>) = update {
+        val normalized = priority.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
+        it.copy(providerPriority = normalized + DEFAULT_PROVIDER_PRIORITY.filterNot(normalized::contains))
+    }
     fun setProviderTimeoutMs(value: Long) = update { it.copy(providerTimeoutMs = value.coerceIn(2_000L, 20_000L)) }
     fun setMaxVisibleLines(value: Int) = update { it.copy(maxVisibleLines = value.coerceIn(1, 5)) }
     fun setFontSizeSp(value: Int) = update { it.copy(fontSizeSp = value.coerceIn(9, 20)) }
@@ -67,6 +66,20 @@ class IslandSettings(context: Context) {
     fun setOffsetYDp(value: Int) = update { it.copy(offsetYDp = value.coerceIn(0, 64)) }
     fun setHideWhenSelectedAppOpen(enabled: Boolean) = update { it.copy(hideWhenSelectedAppOpen = enabled) }
     fun setHiddenAppPackages(packages: Set<String>) = update { it.copy(hiddenAppPackages = packages.toSet()) }
+
+    private fun readProviderPriority(): List<String> {
+        val saved = prefs.getString(KEY_PROVIDER_PRIORITY, null)
+            ?.split(',')
+            ?.map { it.trim().lowercase() }
+            ?.filter { it.isNotEmpty() }
+            .orEmpty()
+        val migrated = if (saved.isEmpty() || saved == listOf("lrclib")) {
+            DEFAULT_PROVIDER_PRIORITY
+        } else {
+            saved + DEFAULT_PROVIDER_PRIORITY.filterNot(saved::contains)
+        }
+        return migrated.distinct()
+    }
 
     private inline fun update(transform: (IslandSettingsState) -> IslandSettingsState) {
         val next = transform(_state.value)
@@ -90,6 +103,7 @@ class IslandSettings(context: Context) {
     }
 
     companion object {
+        private val DEFAULT_PROVIDER_PRIORITY = listOf("petitlyrics", "lrclib", "netease")
         private const val PREFS_NAME = "island_settings"
         private const val KEY_LYRICS_ENABLED = "lyrics_enabled"
         private const val KEY_WORD_SYNC = "word_sync"
