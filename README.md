@@ -82,7 +82,7 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 
 - **プロバイダーと優先度**: PetitLyrics、LyricsPlus、Unison、LRCLIB、NetEaseを同梱しています。5つは並列に検索し、既定優先順は PetitLyrics → LyricsPlus → Unison → LRCLIB → NetEase です（順番にフォールバックする意味ではありません）。優先度は候補の採点が同点のときの優先に使います。優先順は保存設定に接続済みですが、設定画面に変更UIはありません。
 - **LRCLIB**: `/api/get` を試し、アルバム指定時のミスはアルバム名なしでも試します。その後 `/api/search` を最大3種類のクエリで候補検索します。プロバイダー内は逐次実行し、要求間に250ms空けます。`instrumental` 応答はMissとして扱います。検索候補では曲名類似度が閾値以上のものを使い、アーティストが一致する候補群を優先したうえで、一致する候補がない場合だけ緩い候補群へフォールバックします。
-- **LyricsPlus**: `lyricsplus.binimum.org/v2/lyrics/get` を `title` / `artist` / `album` / `duration` で検索します。`type=Word` の場合は `syllabus` の時刻を単語タイミングとして使い、全シラブルが行内で時刻を持ち、連結文字列が行本文と一致する場合だけ採用します。背景ボーカルは別行に分離し、`metadata.totalDuration` または `metadata.songParts` があれば曲長検証にも使います。
+- **LyricsPlus**: `lyricsplus.binimum.org/v2/lyrics/get` を `title` / `artist` / `album` / `duration` で検索します。`type=Word` の場合は `syllabus` の時刻を単語タイミングとして使い、全シラブルが行内で時刻を持ち、連結文字列が行本文と一致する場合だけ採用します。背景ボーカルは別行に分離し、曲長検証には明示的な `metadata.totalDuration` だけを使います。`metadata.songParts` は曲全体の長さではなくセクション情報のため曲長には使いません。
 - **Unison**: `unison.betterlyrics.org/lyrics` を `song` / `artist` / `album` / `duration` で検索します。TTML（単語同期・x-bg・翻訳除外）またはLRCを返します。APIキーは不要です。
 - **PetitLyrics**: 構造化POST APIに`lyricsType=3`で検索可能な曲ごとに1回だけ問い合わせます（曲名またはartistが正規化後に空なら送信しません）。単語同期`<wsy>`、LRC、プレーン歌詞を解析し、`duration`はミリ秒として扱います（[参照実装](https://raw.githubusercontent.com/sydlexius/canticle/main/internal/petitlyrics/client.go)）。tier 2のLSYバイナリはテキスト歌詞を組み合わせる別要求が必要なため、1要求制約により扱いません。PetitLyricsには設定でOFFにできない30秒の最低間隔も設定しています。
 - **NetEase**: 非公式の旧HTTPS検索APIで上位10件を調べ、曲名・アーティストの厳格一致と、両方の曲長がある場合は差±8秒以内で候補を絞ってから歌詞APIを呼びます。歌詞APIの`lrc.lyric`（原文）だけを使い、翻訳欄は混ぜません。
@@ -91,8 +91,8 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 - **キャッシュ**: LRU 256件（`providerId|identity`キー）。`Found`と`Miss`を保存し、`Failed`は保存しません。同期歌詞以外の結果とMissは10分で失効します。429由来のMissは30秒で失効します。
 - **レート制限**: プロバイダー別トークンバケット（burst 10、以降0.5 request/秒）。HTTP 429は当該曲で即時再試行せずMissとして扱い、`Retry-After`を受け取った場合は同じプロバイダーへの後続要求をcooldownします。PetitLyricsにはさらに30秒の最低間隔があります。cooldownとキャッシュの失効後は、同一トラックでも検索が再開され得ます。
 - **レースとtimeout**: 未キャッシュのプロバイダーを並列実行し、最初の同期歌詞`Found`から2秒の猶予、全体で12秒の締切で打ち切ります。プロバイダーtimeoutは設定可能で、既定15秒（2〜20秒）。全体期限が先に来ればキャンセルされます。ブロッキングHTTPはキャンセル時に接続を切断して中断します。
-- **ランキング**: 曲長が分かる候補は差±8秒超、最終歌詞行が曲長+2秒を超える候補を除外します。複数の歌詞候補は行テキストのLCSで対応付け、3行以上の一致がある場合だけ時刻差を評価します。対応付けの中央値ずれ2.5秒超または複数行のドリフト1.5秒超は棄却します。同期歌詞候補が1件でもあればプレーン歌詞候補は採用対象から外し、残りを曲長一致・word sync・alignment・曲長検証（provider-reported duration +5点）で採点し、provider優先度は同点時のタイブレークにします。
-- **診断**: 設定画面には直近20曲分のprovider結果と検索所要時間を表示します。履歴は端末メモリ内のみです。PetitLyricsの`NoSongs`が3曲連続すると、API変更またはclientAppId問題の疑いを表示します。
+- **ランキング**: 曲長が分かる候補は差±8秒超、最終歌詞行が曲長+2秒を超える候補を除外します。複数の歌詞候補は行テキストのLCSで対応付け、3行以上の一致がある場合だけ時刻差を評価します。対応付けの中央値ずれ2.5秒超または複数行のドリフト1.5秒超は棄却しますが、全候補がそれだけで棄却される場合は最有力の同期候補を最終フォールバックとして返します。同期歌詞候補が1件でもあればプレーン歌詞候補は採用対象から外し、残りを曲長一致・word sync・alignment・曲長検証（provider-reported duration +5点）で採点し、provider優先度は同点時のタイブレークにします。
+- **診断**: 設定画面には直近20曲分のprovider結果、実際に採用されたプロバイダー（採用なしを含む）、検索所要時間を表示します。履歴は端末メモリ内のみです。PetitLyricsの`NoSongs`が3曲連続すると、API変更またはclientAppId問題の疑いを表示します。
 - **表示**: 同期歌詞（`syncedLines`）が取得でき、再生ゲートが開いているときだけ歌詞を表示します。プレーン歌詞のみのレスポンスは取得・記録しますが島には表示せず、曲名・アーティスト表示になります。
 - **パーサー**: LRC（複数タイムスタンプ、`[offset:]`、`[length:]`、拡張単語タグ `<mm:ss.xx>`、プレーン歌詞。offsetはファイル全体の解析後に全行へ適用）、PetitLyricsの`<wsy>`、KRC（`krc1`ヘッダー+XOR+zlib）、TTML（`<p>`/`<span>`、`dur`、`<br>`、`ttm:role="x-bg"`、翻訳・転写ロールの除外、body dur、XXE無効、深さ制限）を実装しています。KRCを返すproviderはまだ接続していませんが、TTMLはUnisonで使用しています。選択された歌詞はHTMLタグ除去・基本エンティティ復号・カンマ後のスペース補正を行ってから表示します。
 - **安全上限**: 最大2000行、時刻は24時間以内、TTMLのXML深さ32、KRC展開後2MBなど。不正入力は例外ではなく`ParseResult.Error`を返します。
@@ -214,7 +214,7 @@ ANDROID_HOME=/path/to/Android/Sdk ANDROID_SDK_ROOT=/path/to/Android/Sdk \
 
 ### 最終確認結果
 
-- 変更後に上記コマンドを実行し、**BUILD SUCCESSFUL（exit code 0）** を確認しました。debugのJVM単体テストは **132件成功・失敗0・skip 0** です。JSON解析にはtest-scopeの`org.json`依存を使い、provider fixtureテストも実行しています。
+- 変更後に上記コマンドを実行し、**BUILD SUCCESSFUL（exit code 0）** を確認しました。debugのJVM単体テストは **135件成功・失敗0・skip 0** です。JSON解析にはtest-scopeの`org.json`依存を使い、provider fixtureテストも実行しています。
 - デバッグ APK: `app/build/outputs/apk/debug/app-debug.apk`。
 - 実機・エミュレータでのインストールや動作確認は行っていません（Xiaomi 実機は未接続）。instrumentation テストもありません。
 
@@ -253,7 +253,7 @@ LRCLIB/NetEaseの✓は同期LRC候補、—は今回確認できなかったこ
 
 ## テストカバレッジ
 
-JVM 単体テストは16ファイル・132ケースで、Androidフレームワークに依存しないロジックを対象にしています。
+JVM 単体テストは16ファイル・135ケースで、Androidフレームワークに依存しないロジックを対象にしています。
 
 | ファイル | 件数 | 対象 |
 |---|---|---|
@@ -264,10 +264,10 @@ JVM 単体テストは16ファイル・132ケースで、Androidフレームワ�
 | `domain/TimerDetectorTest.kt` | 3 | 通知からのタイマー検出、誤検出防止、カウントアップ／カウントダウンの実行中判定 |
 | `lyrics/LyricsParserTest.kt` | 12 | LRC/KRC/TTMLの解析、offsetの全行適用、複数stampのword時刻、length/body dur、TTMLの背景・翻訳除外、安全上限、XXE拒否 |
 | `lyrics/LyricsProviderTest.kt` | 10 | LRCLIB exact/search、アーティスト一致優先、逐次クエリ間隔、slow exact後のsearch、429処理 |
-| `lyrics/NewLyricsProvidersTest.kt` | 7 | LyricsPlus/Unisonのクエリ、単語・行同期、背景分離、songParts曲長、LRC/TTML、429 |
-| `lyrics/LyricsRankingTest.kt` | 11 | LCS alignment（繰り返し行を含む）、曲長、word sync、検証済みduration、provider優先度タイブレーク |
+| `lyrics/NewLyricsProvidersTest.kt` | 8 | LyricsPlus/Unisonのクエリ、単語・行同期、背景分離、totalDuration優先、songParts非曲長扱い、LRC/TTML、429 |
+| `lyrics/LyricsRankingTest.kt` | 12 | LCS alignment（繰り返し行を含む）、曲長、word sync、検証済みduration、provider優先度タイブレーク、全候補不一致時のフォールバック |
 | `lyrics/LyricsSyncTest.kt` | 17 | 位置補間、残り時間・残り割合、再生速度、一時停止、歌詞行、PlaybackGate（seek時維持を含む） |
-| `lyrics/LyricsLookupTest.kt` | 26 | identity、settle、miss TTL、Found格上げ、provider別cooldown、診断履歴、rate limiter、race、同期歌詞の採用、マークアップ除去 |
+| `lyrics/LyricsLookupTest.kt` | 27 | identity、settle、miss TTL、Found格上げ、provider別cooldown、診断履歴・採用provider、rate limiter、race、同期歌詞の採用、マークアップ除去 |
 | `lyrics/LyricsTextCleanerTest.kt` | 2 | HTMLタグ除去、エンティティ復号、カンマ後スペース、単語タイミング保持 |
 | `lyrics/LyricsTrackIdentityTest.kt` | 1 | アーティスト・曲名のidentity正規化 |
 | `lyrics/LyricsVisibilityDiagnosticsTest.kt` | 6 | 歌詞表示可否の理由分類 |

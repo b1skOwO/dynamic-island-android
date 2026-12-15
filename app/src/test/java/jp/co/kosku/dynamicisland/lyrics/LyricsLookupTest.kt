@@ -391,10 +391,28 @@ class LyricsLookupTest {
         lookup.update(snapshot(title = "Plain"))
         advanceUntilIdle()
         assertEquals("p=found:plain", lookup.diagnostics.value.last().providerSummary)
+        assertEquals("p", lookup.diagnostics.value.last().selectedProviderId)
 
         lookup.update(snapshot(title = "Synced"))
         advanceUntilIdle()
         assertEquals("p=found:synced", lookup.diagnostics.value.last().providerSummary)
+        assertEquals("p", lookup.diagnostics.value.last().selectedProviderId)
+        lookup.close()
+    }
+
+    @Test
+    fun diagnosticsReportNoSelectionWhenFoundCandidateIsRejected() = runTest {
+        val provider = FakeProvider("p") {
+            FetchResult.Found("p", lines(10_000L), durationMs = 100_000L)
+        }
+        val lookup = service(this, listOf(provider))
+
+        lookup.update(snapshot(durationMs = 200_000L))
+        advanceUntilIdle()
+
+        val diagnostic = lookup.diagnostics.value.last()
+        assertEquals("p=found:synced", diagnostic.providerSummary)
+        assertNull(diagnostic.selectedProviderId)
         lookup.close()
     }
 

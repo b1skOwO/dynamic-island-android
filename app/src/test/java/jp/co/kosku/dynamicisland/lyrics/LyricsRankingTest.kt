@@ -220,6 +220,19 @@ class LyricsRankingTest {
     }
 
     @Test
+    fun bestEffortSyncedCandidateIsReturnedWhenEveryTimingDisagrees() {
+        val track = track(durationMs = 200_000L)
+        val a = candidate("a", starts = listOf(10_000, 20_000, 30_000, 40_000), wordSync = true)
+        val b = candidate("b", starts = listOf(18_000, 28_000, 38_000, 48_000))
+
+        val ranked = LyricsRanker.rank(track, listOf(a, b))
+
+        assertEquals(2, ranked.size)
+        assertEquals("a", ranked.first().candidate.providerId)
+        assertEquals("a", LyricsRanker.selectBest(track, listOf(a, b))?.providerId)
+    }
+
+    @Test
     fun singleCandidateWithReasonableDurationIsAccepted() {
         val track = track(durationMs = 200_000L)
         val only = candidate("only", starts = listOf(10_000, 70_000, 130_000), wordSync = true)

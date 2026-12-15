@@ -44,11 +44,24 @@ object LyricsRanker {
         // candidate outrank a timed one just because its duration or priority is better.
         val rankedPool = structurallyValid.filter { it.lyrics.isSynced }
             .ifEmpty { structurallyValid }
-        val prepared = rankedPool.map { it to syncedLines(it.lyrics) }
+        val strict = rankPool(track, rankedPool, rejectMisaligned = true)
+        if (strict.isNotEmpty()) return strict
+        // If every candidate was discarded only because providers disagree on line
+        // timing, keep them as a best-effort fallback instead of showing no lyrics
+        // even though a provider reported a timed result.
+        return rankPool(track, rankedPool, rejectMisaligned = false)
+    }
+
+    private fun rankPool(
+        track: LyricsTrack,
+        pool: List<LyricsCandidate>,
+        rejectMisaligned: Boolean
+    ): List<RankedCandidate> {
+        val prepared = pool.map { it to syncedLines(it.lyrics) }
         val ranked = mutableListOf<RankedCandidate>()
         for ((candidate, lines) in prepared) {
             val alignment = bestAlignment(lines, prepared.filter { it.first !== candidate })
-            if (alignment != null) {
+            if (rejectMisaligned && alignment != null) {
                 if (alignment.medianGapMs > MAX_MEDIAN_GAP_MS) continue
                 if (alignment.driftMs > MAX_DRIFT_MS) continue
             }

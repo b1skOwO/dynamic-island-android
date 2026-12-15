@@ -92,10 +92,7 @@ class NewLyricsProvidersTest {
             .put("type", "Word")
             .put(
                 "metadata",
-                JSONObject().put(
-                    "songParts",
-                    JSONArray().put(JSONObject().put("time", 0).put("duration", 180_000))
-                )
+                JSONObject().put("totalDuration", "00:03:00.000")
             )
             .put("lyrics", JSONArray().put(line))
             .toString()
@@ -115,6 +112,34 @@ class NewLyricsProvidersTest {
         assertTrue(client.urls.single().contains("artist=Artist"))
         assertTrue(client.urls.single().contains("album=Album"))
         assertTrue(client.urls.single().contains("duration=180"))
+    }
+
+    @Test
+    fun lyricsPlusDoesNotUseSongPartsAsTrackDuration() = runBlocking {
+        val line = JSONObject()
+            .put("time", 1_000)
+            .put("duration", 2_000)
+            .put("text", "Hello world")
+        // Lemon-style response: no totalDuration, and songParts end well before
+        // the real track length. This must not become the candidate duration.
+        val body = JSONObject()
+            .put("type", "Line")
+            .put(
+                "metadata",
+                JSONObject().put(
+                    "songParts",
+                    JSONArray().put(JSONObject().put("time", 0).put("duration", 244_766))
+                )
+            )
+            .put("lyrics", JSONArray().put(line))
+            .toString()
+
+        val result = LyricsPlusProvider(FakeHttpClient(HttpResponse(200, body))).fetch(track)
+
+        assertTrue("Expected Found but was $result", result is FetchResult.Found)
+        val found = result as FetchResult.Found
+        assertEquals("Hello world", found.lyrics.syncedLines.single().text)
+        assertEquals(null, found.durationMs)
     }
 
     @Test

@@ -440,7 +440,7 @@ private fun SettingsScreen(container: AppContainer) {
                     text = "・プロバイダー: PetitLyrics・LyricsPlus・Unison・LRCLIB・NetEase を同梱し、結果を並列取得します。\n" +
                         "・採点優先度: 設定優先順（既定: PetitLyrics → LyricsPlus → Unison → LRCLIB → NetEase）を同点時の優先に使用します。NetEaseは非公式APIです。\n" +
                         "・PetitLyricsは構造化POST APIを使用します。clientAppIdの利用条件とAPIの継続性には不確実さがあります。\n" +
-                        "・歌詞は同じ曲 identity (artist / title / album / 曲長秒) が 2 秒継続した場合のみ検索します。\n" +
+                        "・歌詞は同じ曲 identity (正規化した artist / title) が 2 秒継続した場合のみ検索します。\n" +
                         "・通信できない場合や歌詞がない場合は曲名・アーティスト表示にフォールバックします。\n" +
                         "・タイマー detected は通知の chronometer / alarm / stopwatch カテゴリに依存します。\n" +
                         "・MIUI の省電力設定や通知リスナーの切断挙動は端末・OS バージョンにより異なります。",
@@ -479,7 +479,7 @@ private fun SettingsScreen(container: AppContainer) {
                     lineHeight = 17.sp
                 )
                 Text(
-                    text = "found:synced＝同期歌詞あり、found:plain＝時刻情報なし（同期表示の対象外）。同期歌詞も、歌詞表示ON・再生中・再生位置の連続進行確認後に表示されます。",
+                    text = "found:synced＝同期歌詞あり、found:plain＝時刻情報なし（同期表示の対象外）。同期歌詞も、歌詞表示ON・再生中・再生位置の連続進行確認後に表示されます。選択＝実際に採用されたプロバイダーで、曲長やタイミングの条件に合う候補がない場合は「なし」になります。",
                     fontSize = 11.sp,
                     color = TextSecondaryColor,
                     lineHeight = 16.sp
@@ -494,7 +494,7 @@ private fun SettingsScreen(container: AppContainer) {
                 } else {
                     lyricDiagnostics.asReversed().forEach { item ->
                         Text(
-                            text = "${item.title} — ${item.artist}（${item.elapsedMs} ms）\n${item.providerSummary}",
+                            text = "${item.title} — ${item.artist}（${item.elapsedMs} ms）\n${item.providerSummary}\n選択: ${item.selectedProviderId ?: "なし"}",
                             fontSize = 11.sp,
                             color = TextSecondaryColor,
                             lineHeight = 15.sp

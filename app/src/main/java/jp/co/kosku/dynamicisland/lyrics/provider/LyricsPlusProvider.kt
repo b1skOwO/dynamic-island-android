@@ -217,20 +217,14 @@ class LyricsPlusProvider(
 
     private fun metadataDuration(root: JSONObject): Long? {
         val metadata = root.optJSONObject("metadata") ?: return null
-        when (val total = metadata.opt("totalDuration")) {
-            is Number -> total.toLong().takeIf { it > 0L && it <= ParserLimits.MAX_TIME_MS }?.let { return it }
-            is String -> ParserSupport.parseClock(total)?.let { return it }
+        // songParts are section metadata and their end can be well short of the
+        // real track length. Treating it as duration made the ranker reject
+        // valid synced lyrics even though the provider reported found:synced.
+        return when (val total = metadata.opt("totalDuration")) {
+            is Number -> total.toLong().takeIf { it > 0L && it <= ParserLimits.MAX_TIME_MS }
+            is String -> ParserSupport.parseClock(total)
+            else -> null
         }
-        // Some responses omit totalDuration and describe the length with songParts instead.
-        val parts = metadata.optJSONArray("songParts") ?: return null
-        var endMs = 0L
-        for (index in 0 until parts.length()) {
-            val part = parts.optJSONObject(index) ?: continue
-            val time = (jsonLong(part, "time") ?: 0L).coerceAtLeast(0L)
-            val duration = (jsonLong(part, "duration") ?: 0L).coerceAtLeast(0L)
-            endMs = maxOf(endMs, (time + duration).coerceAtMost(ParserLimits.MAX_TIME_MS))
-        }
-        return endMs.takeIf { it > 0L }
     }
 
     private fun jsonText(source: JSONObject, key: String): String {

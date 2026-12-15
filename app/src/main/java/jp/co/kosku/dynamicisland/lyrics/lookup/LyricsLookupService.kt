@@ -27,6 +27,8 @@ data class LyricsLookupDiagnostic(
     val artist: String,
     val providerSummary: String,
     val elapsedMs: Long,
+    /** Provider actually adopted for this lookup, or null when ranking selected nothing. */
+    val selectedProviderId: String? = null,
     val occurredAtMs: Long = System.currentTimeMillis()
 )
 
@@ -232,8 +234,14 @@ class LyricsLookupService(
             }
         }
         if (!isCurrent(identity, myGeneration)) return null
-        recordDiagnostic(track, outcome.results, (clock.nowMs() - lookupStartedAtMs).coerceAtLeast(0L))
         val best = outcome.best
+        val selected = best ?: cachedPlain
+        recordDiagnostic(
+            track = track,
+            results = outcome.results,
+            elapsedMs = (clock.nowMs() - lookupStartedAtMs).coerceAtLeast(0L),
+            selectedProviderId = selected?.let(::providerIdOf)
+        )
         _state.value = when {
             best != null -> LookupState.Found(identity, best.lyrics)
             cachedPlain != null -> LookupState.Found(identity, cachedPlain.lyrics)
@@ -277,7 +285,12 @@ class LyricsLookupService(
         is FetchResult.Failed -> result.providerId
     }
 
-    private fun recordDiagnostic(track: LyricsTrack, results: List<FetchResult>, elapsedMs: Long) {
+    private fun recordDiagnostic(
+        track: LyricsTrack,
+        results: List<FetchResult>,
+        elapsedMs: Long,
+        selectedProviderId: String?
+    ) {
         val petitResult = results.lastOrNull { providerIdOf(it) == PETITLYRICS_PROVIDER_ID }
         synchronized(diagnosticsLock) {
             when (petitResult) {
@@ -307,7 +320,8 @@ class LyricsLookupService(
                 title = track.title,
                 artist = track.artist,
                 providerSummary = details.ifBlank { "no provider response" },
-                elapsedMs = elapsedMs
+                elapsedMs = elapsedMs,
+                selectedProviderId = selectedProviderId
             )
             _diagnostics.value = (_diagnostics.value + record).takeLast(MAX_DIAGNOSTICS)
         }
