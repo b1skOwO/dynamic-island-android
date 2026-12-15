@@ -93,8 +93,7 @@ sealed interface IslandContent {
     data class Notifications(
         val items: List<AppNotificationItem>,
         val headsUpAlert: AppNotificationItem? = null,
-        val overflowCount: Int = 0,
-        val sourceOnly: Boolean = false
+        val overflowCount: Int = 0
     ) : IslandContent {
         override val priority: Int = 3
     }

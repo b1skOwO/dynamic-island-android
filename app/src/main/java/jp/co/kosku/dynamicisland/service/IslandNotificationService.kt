@@ -200,6 +200,7 @@ class IslandNotificationService : NotificationListenerService() {
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         if (sbn == null) return
         if (sbn.packageName == packageName) return
+        container.dismissHeadsUp(sbn.key)
         if (allItems.remove(sbn.key) != null) {
             container.unregisterNotification(sbn.key)
             publishNotifications()

@@ -597,15 +597,13 @@ private fun CollapsedContent(
     artwork: ImageBitmap?,
     settings: IslandSettingsState
 ) {
+    val headsUp = state.secondary
+        .filterIsInstance<IslandContent.Notifications>()
+        .firstOrNull()
+        ?.headsUpAlert
     when (val primary = state.primary) {
-        is IslandContent.Media -> {
-            val headsUp = state.secondary
-                .filterIsInstance<IslandContent.Notifications>()
-                .firstOrNull()
-                ?.headsUpAlert
-            CollapsedMedia(container, primary, artwork, settings, headsUp)
-        }
-        is IslandContent.Timer -> CollapsedTimer(container, primary)
+        is IslandContent.Media -> CollapsedMedia(container, primary, artwork, settings, headsUp)
+        is IslandContent.Timer -> CollapsedTimer(container, primary, headsUp)
         is IslandContent.Notifications -> CollapsedNotifications(container, primary)
         is IslandContent.Idle -> Box(Modifier.size(width = 32.dp, height = 20.dp))
     }
@@ -630,19 +628,13 @@ private fun CollapsedMedia(
             barColor = AccentBlue,
             modifier = Modifier.width(18.dp)
         )
-        when {
-            headsUp != null -> HeadsUpInline(
-                container = container,
-                item = headsUp,
-                modifier = Modifier.weight(1f, fill = false).widthIn(max = 190.dp)
-            )
-            else -> CollapsedMediaTickerLabel(
-                container = container,
-                media = media,
-                settings = settings,
-                modifier = Modifier.weight(1f, fill = false).widthIn(max = 180.dp)
-            )
-        }
+        CollapsedMediaTickerLabel(
+            container = container,
+            media = media,
+            settings = settings,
+            modifier = Modifier.weight(1f, fill = false).widthIn(max = 180.dp)
+        )
+        headsUp?.let { NotificationBadge(container, it) }
     }
 }
 
@@ -679,7 +671,11 @@ private fun CollapsedMediaTickerLabel(
 }
 
 @Composable
-private fun CollapsedTimer(container: AppContainer, timer: IslandContent.Timer) {
+private fun CollapsedTimer(
+    container: AppContainer,
+    timer: IslandContent.Timer,
+    headsUp: AppNotificationItem?
+) {
     Row(
         modifier = Modifier.height(40.dp).padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -690,6 +686,7 @@ private fun CollapsedTimer(container: AppContainer, timer: IslandContent.Timer) 
         if (timer.isCountUp) {
             Text(text = "経過", color = TextMuted, fontSize = 9.sp)
         }
+        headsUp?.let { NotificationBadge(container, it) }
     }
 }
 
@@ -707,22 +704,16 @@ private fun CollapsedTimerValue(container: AppContainer, timer: IslandContent.Ti
 
 @Composable
 private fun CollapsedNotifications(container: AppContainer, notifications: IslandContent.Notifications) {
-    if (notifications.sourceOnly) {
-        notifications.headsUpAlert?.let { NotificationSourceOnlyRow(container, it, expanded = false) }
-        return
-    }
     val alert = notifications.headsUpAlert
     if (alert != null) {
         Row(
             modifier = Modifier.height(40.dp).padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            AppIconFromContainer(container, alert.packageName, alert.appLabel, 22.dp)
             HeadsUpInline(
                 container = container,
                 item = alert,
-                modifier = Modifier.widthIn(max = 210.dp)
+                modifier = Modifier.widthIn(max = 310.dp)
             )
         }
         return
@@ -747,26 +738,27 @@ private fun CollapsedNotifications(container: AppContainer, notifications: Islan
 }
 
 @Composable
-private fun NotificationSourceOnlyRow(
+private fun NotificationBadge(
     container: AppContainer,
     item: AppNotificationItem,
-    expanded: Boolean
+    modifier: Modifier = Modifier
 ) {
-    Row(
-        modifier = if (expanded) Modifier.fillMaxWidth().padding(vertical = 8.dp)
-        else Modifier.height(40.dp).padding(horizontal = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(if (expanded) 10.dp else 8.dp)
+    Box(
+        modifier = modifier
+            .size(24.dp)
+            .clip(CircleShape)
+            .background(AccentBlue.copy(alpha = 0.9f)),
+        contentAlignment = Alignment.Center
     ) {
-        AppIconFromContainer(container, item.packageName, item.appLabel, if (expanded) 26.dp else 22.dp)
-        Text(
-            text = item.appLabel,
-            color = TextPrimary,
-            fontSize = if (expanded) 13.sp else 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
+        Box(
+            modifier = Modifier
+                .size(20.dp)
+                .clip(CircleShape)
+                .background(IslandBlack),
+            contentAlignment = Alignment.Center
+        ) {
+            AppIconFromContainer(container, item.packageName, item.appLabel, 18.dp)
+        }
     }
 }
 
@@ -781,17 +773,20 @@ private fun HeadsUpInline(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        AppIconFromContainer(container, item.packageName, item.appLabel, 18.dp)
+        AppIconFromContainer(container, item.packageName, item.appLabel, 22.dp)
         Column(modifier = Modifier.weight(1f, fill = false)) {
+            val label = notificationLabel(item)
+            if (label.isNotBlank()) {
+                Text(
+                    text = label,
+                    color = TextMuted,
+                    fontSize = 9.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             Text(
-                text = item.appLabel,
-                color = TextMuted,
-                fontSize = 9.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = item.title.ifBlank { item.text }.ifBlank { item.appLabel },
+                text = notificationDetail(item),
                 color = TextPrimary,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -800,6 +795,19 @@ private fun HeadsUpInline(
             )
         }
     }
+}
+
+private fun notificationLabel(item: AppNotificationItem): String =
+    item.appLabel.trim().takeUnless { it.isBlank() || it == item.packageName }.orEmpty()
+
+private fun notificationDetail(item: AppNotificationItem): String {
+    val title = item.title.trim().replace('\n', ' ')
+    val text = item.text.trim().replace('\n', ' ')
+    return listOf(title, text)
+        .filter { it.isNotBlank() }
+        .distinct()
+        .joinToString(" — ")
+        .ifBlank { "通知" }
 }
 
 // ---- Expanded ----
@@ -1038,54 +1046,15 @@ private fun ExpandedTimerValue(container: AppContainer, timer: IslandContent.Tim
 
 @Composable
 private fun ExpandedNotifications(container: AppContainer, notifications: IslandContent.Notifications) {
-    if (notifications.sourceOnly) {
-        notifications.headsUpAlert?.let { NotificationSourceOnlyRow(container, it, expanded = true) }
-        return
-    }
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        notifications.items.forEach { item ->
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(CardColor)
-                    .clickable { container.openNotification(item.key) }
-                    .padding(horizontal = 8.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                AppIconFromContainer(container, item.packageName, item.appLabel, 26.dp)
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = item.appLabel,
-                        color = TextMuted,
-                        fontSize = 9.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = item.title.ifBlank { item.text }.ifBlank { "(タイトルなし)" },
-                        color = TextPrimary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (item.text.isNotBlank() && item.text != item.title) {
-                        Text(
-                            text = item.text,
-                            color = TextSecondary,
-                            fontSize = 11.sp,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-            }
-        }
+        val alert = notifications.headsUpAlert
+        if (alert != null) NotificationAlertCard(container, alert)
+        notifications.items
+            .filterNot { it.key == alert?.key }
+            .forEach { NotificationAlertCard(container, it) }
         if (notifications.overflowCount > 0) {
             Text(
                 text = "他 ${notifications.overflowCount} 件の通知",
@@ -1105,24 +1074,92 @@ private fun SecondaryRow(
     when (content) {
         is IslandContent.Media -> SecondaryMediaRow(container, content, artwork)
         is IslandContent.Timer -> SecondaryTimerRow(container, content)
-        is IslandContent.Notifications -> Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            content.items.take(4).forEach { item ->
-                AppIcon(container.appIcon(item.packageName), item.appLabel, 18.dp)
-            }
-            val count = content.items.size + content.overflowCount
-            Text(
-                text = "通知 $count 件",
-                color = TextSecondary,
-                fontSize = 11.sp,
-                modifier = Modifier.weight(1f)
-            )
-            Text(text = "（優先度: 低）", color = Color(0xFF5F6673), fontSize = 9.sp)
-        }
+        is IslandContent.Notifications -> SecondaryNotificationsRow(container, content)
         is IslandContent.Idle -> Unit
+    }
+}
+
+@Composable
+private fun SecondaryNotificationsRow(
+    container: AppContainer,
+    notifications: IslandContent.Notifications
+) {
+    val alert = notifications.headsUpAlert
+    if (alert != null) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            NotificationAlertCard(container, alert)
+            val others = (notifications.items.size + notifications.overflowCount - 1).coerceAtLeast(0)
+            if (others > 0) {
+                Text(
+                    text = "他 $others 件の通知",
+                    color = TextMuted,
+                    fontSize = 10.sp
+                )
+            }
+        }
+        return
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        notifications.items.take(4).forEach { item ->
+            AppIconFromContainer(container, item.packageName, item.appLabel, 18.dp)
+        }
+        val count = notifications.items.size + notifications.overflowCount
+        Text(
+            text = "通知 $count 件",
+            color = TextSecondary,
+            fontSize = 11.sp,
+            modifier = Modifier.weight(1f)
+        )
+        Text(text = "（優先度: 低）", color = Color(0xFF5F6673), fontSize = 9.sp)
+    }
+}
+
+@Composable
+private fun NotificationAlertCard(container: AppContainer, item: AppNotificationItem) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(CardColor)
+            .clickable { container.openNotification(item.key) }
+            .padding(horizontal = 8.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        AppIconFromContainer(container, item.packageName, item.appLabel, 26.dp)
+        Column(modifier = Modifier.weight(1f)) {
+            val label = notificationLabel(item)
+            if (label.isNotBlank()) {
+                Text(
+                    text = label,
+                    color = TextMuted,
+                    fontSize = 9.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                text = item.title.ifBlank { item.text }.ifBlank { "(タイトルなし)" },
+                color = TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (item.text.isNotBlank() && item.text != item.title) {
+                Text(
+                    text = item.text,
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
     }
 }
 

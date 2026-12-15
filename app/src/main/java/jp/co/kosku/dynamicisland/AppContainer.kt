@@ -239,6 +239,7 @@ class AppContainer(context: Context) {
     fun onHeadsUp(item: AppNotificationItem?) {
         if (item == null) {
             headsUpJob?.cancel()
+            headsUpJob = null
             headsUp.value = null
             return
         }
@@ -260,6 +261,14 @@ class AppContainer(context: Context) {
         if (current.packageName == packageName && current.appLabel != appLabel) {
             headsUp.value = current.copy(appLabel = appLabel)
         }
+    }
+
+    /** Dismisses a heads-up immediately when its source notification leaves the shade. */
+    fun dismissHeadsUp(key: String) {
+        if (headsUp.value?.key != key) return
+        headsUpJob?.cancel()
+        headsUpJob = null
+        headsUp.value = null
     }
 
     /** Stores the Android PendingIntents behind a notification key. */

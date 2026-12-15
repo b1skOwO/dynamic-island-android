@@ -43,24 +43,11 @@ object StateCoordinator {
         val mediaContent = buildMedia(input)
         val timerContent = buildTimer(input)
         val notificationContent = buildNotifications(input)
-        if (input.headsUp != null && mediaContent != null && input.media?.isPlaying == true) {
-            return IslandUiState(
-                primary = IslandContent.Notifications(
-                    items = emptyList(),
-                    headsUpAlert = input.headsUp,
-                    overflowCount = 0,
-                    sourceOnly = true
-                ),
-                // The alert replaces the playing media slot, but a running timer must
-                // stay available in the expanded secondary rows.
-                secondary = listOfNotNull(timerContent)
-            )
-        }
 
         val available = listOfNotNull(mediaContent, timerContent, notificationContent)
-        // A transient source-only alert replaces active playback only. Timers and
-        // paused media keep their normal priority, with the alert carried by the
-        // secondary notification content.
+        // New notifications never replace active media or a running timer. The alert
+        // is carried by the notification content, so each primary presentation can
+        // add its own compact heads-up treatment without dropping the main content.
         val primary: IslandContent = available.minByOrNull { it.priority }
             ?: IslandContent.Idle(hideCompletely = input.hideWhenIdle)
         val secondary = available.filter { it !== primary }.sortedBy { it.priority }

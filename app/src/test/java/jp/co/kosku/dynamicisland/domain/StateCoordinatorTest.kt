@@ -14,7 +14,6 @@ import jp.co.kosku.dynamicisland.lyrics.sync.LyricsTimeline
 import jp.co.kosku.dynamicisland.lyrics.sync.LyricsVisibilityDiagnostics
 import jp.co.kosku.dynamicisland.lyrics.sync.PlaybackGateStatus
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -54,7 +53,7 @@ class StateCoordinatorTest {
     )
 
     @Test
-    fun playingMediaWithHeadsUpShowsOnlySourceAppUntilHeadsUpClears() {
+    fun playingMediaWithHeadsUpKeepsMediaAndCarriesAlertInSecondary() {
         val source = notification("source")
         val state = StateCoordinator.resolve(
             input(
@@ -64,11 +63,10 @@ class StateCoordinatorTest {
             )
         )
 
-        val primary = state.primary as? IslandContent.Notifications
-        assertTrue(primary != null)
-        assertTrue(primary!!.sourceOnly)
-        assertEquals(source.key, primary.headsUpAlert?.key)
-        assertTrue(state.secondary.isEmpty())
+        assertTrue(state.primary is IslandContent.Media)
+        val notifications = state.secondary.filterIsInstance<IslandContent.Notifications>().single()
+        assertEquals(source.key, notifications.headsUpAlert?.key)
+        assertTrue(state.secondary.none { it is IslandContent.Media })
 
         val restored = StateCoordinator.resolve(input(media = media(isPlaying = true)))
         assertTrue(restored.primary is IslandContent.Media)
@@ -111,12 +109,11 @@ class StateCoordinatorTest {
 
         assertTrue(state.primary is IslandContent.Media)
         val notifications = state.secondary.filterIsInstance<IslandContent.Notifications>().single()
-        assertFalse(notifications.sourceOnly)
         assertEquals(source.key, notifications.headsUpAlert?.key)
     }
 
     @Test
-    fun sourceOnlyAlertKeepsRunningTimerInSecondary() {
+    fun playingMediaWithHeadsUpKeepsRunningTimerAndNotificationsInSecondary() {
         val source = notification("source")
         val timer = TimerInfo(
             key = "timer",
@@ -135,11 +132,10 @@ class StateCoordinatorTest {
             )
         )
 
-        val primary = state.primary as? IslandContent.Notifications
-        assertTrue(primary != null)
-        assertTrue(primary!!.sourceOnly)
-        assertEquals(source.key, primary.headsUpAlert?.key)
+        assertTrue(state.primary is IslandContent.Media)
         assertTrue(state.secondary.any { it is IslandContent.Timer && it.key == "timer" })
+        val notifications = state.secondary.filterIsInstance<IslandContent.Notifications>().single()
+        assertEquals(source.key, notifications.headsUpAlert?.key)
     }
 
     @Test
