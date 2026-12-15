@@ -32,6 +32,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.LinkedHashMap
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Collects posted notifications and media sessions and forwards them to the
@@ -56,7 +58,16 @@ class IslandNotificationService : NotificationListenerService() {
     private var currentControllers: List<MediaController> = emptyList()
     private var currentController: MediaController? = null
     private var artworkJob: Job? = null
-    private var artworkRequest: String? = null
+    private var artworkIdentity: String? = null
+    private val appLabelCache = object : LinkedHashMap<String, String>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
+            size > MAX_APP_LABEL_CACHE_ENTRIES
+    }
+    private val missingAppLabels = object : LinkedHashMap<String, Unit>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Unit>?): Boolean =
+            size > MAX_APP_LABEL_CACHE_ENTRIES
+    }
+    private val pendingAppLabels = ConcurrentHashMap.newKeySet<String>()
     private var destroyed = false
 
     private val sessionsChangedListener =
@@ -120,7 +131,7 @@ class IslandNotificationService : NotificationListenerService() {
         container.onHeadsUp(null)
         releaseCurrentController()
         container.onMediaSnapshot(null)
-        container.onArtwork(null)
+        clearArtwork()
         container.onMediaActions(MediaActions())
     }
 
@@ -189,14 +200,9 @@ class IslandNotificationService : NotificationListenerService() {
         if (flags and Notification.FLAG_GROUP_SUMMARY != 0) return null
         val extras: Bundle = notification.extras ?: Bundle()
 
-        val appLabel = try {
-            val pm = packageManager
-            pm.getApplicationLabel(pm.getApplicationInfo(sbn.packageName, 0)).toString()
-        } catch (e: PackageManager.NameNotFoundException) {
-            sbn.packageName
-        } catch (e: Exception) {
-            sbn.packageName
-        }
+        val cachedAppLabel = appLabelCache[sbn.packageName]
+        val appLabel = cachedAppLabel ?: sbn.packageName
+        if (cachedAppLabel == null) resolveAppLabelAsync(sbn.packageName)
 
         val title = firstNonBlank(
             extras.getCharSequence(Notification.EXTRA_TITLE),
@@ -238,6 +244,51 @@ class IslandNotificationService : NotificationListenerService() {
             actions = actions,
             isMediaStyle = isMediaStyle
         )
+    }
+
+    private fun resolveAppLabelAsync(packageName: String) {
+        if (packageName.isBlank() || packageName in appLabelCache ||
+            packageName in missingAppLabels || !pendingAppLabels.add(packageName)
+        ) return
+
+        ioScope.launch {
+            val label = try {
+                val pm = applicationContext.packageManager
+                pm.getApplicationLabel(pm.getApplicationInfo(packageName, 0))
+                    .toString().trim().takeIf { it.isNotBlank() }
+            } catch (e: PackageManager.NameNotFoundException) {
+                Log.d(TAG, "No app label for $packageName")
+                null
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to load app label for $packageName", e)
+                null
+            } finally {
+                pendingAppLabels.remove(packageName)
+            }
+
+            withContext(Dispatchers.Main) {
+                if (destroyed) return@withContext
+                if (label == null) {
+                    missingAppLabels[packageName] = Unit
+                    return@withContext
+                }
+
+                appLabelCache[packageName] = label
+                val currentItems = allItems.entries.toList()
+                var changed = false
+                currentItems.forEach { (key, item) ->
+                    if (item.packageName == packageName && item.appLabel != label) {
+                        allItems[key] = item.copy(appLabel = label)
+                        changed = true
+                    }
+                }
+                if (changed) {
+                    publishNotifications()
+                    updateTimer()
+                }
+                container.updateHeadsUpAppLabel(packageName, label)
+            }
+        }
     }
 
     private fun firstNonBlank(vararg values: CharSequence?): String =
@@ -361,14 +412,17 @@ class IslandNotificationService : NotificationListenerService() {
             publishMediaState(active, active.playbackState)
         } else {
             container.onMediaSnapshot(null)
-            container.onArtwork(null)
+            clearArtwork()
             container.onMediaActions(MediaActions())
         }
     }
 
     private fun pickController(controllers: List<MediaController>): MediaController? {
         if (controllers.isEmpty()) return null
-        val playing = controllers.filter { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+        val playing = controllers.filter {
+            it.playbackState?.state == PlaybackState.STATE_PLAYING ||
+                it.playbackState?.state == PlaybackState.STATE_BUFFERING
+        }
         val current = currentController
         if (current != null && playing.any { it.sessionToken == current.sessionToken }) return current
         return playing.firstOrNull { it.metadata != null }
@@ -384,7 +438,7 @@ class IslandNotificationService : NotificationListenerService() {
         val state = stateOverride ?: controller.playbackState
         if (metadata == null && state == null) {
             container.onMediaSnapshot(null)
-            container.onArtwork(null)
+            clearArtwork()
             return
         }
 
@@ -399,13 +453,15 @@ class IslandNotificationService : NotificationListenerService() {
             ?: metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_DESCRIPTION)
             ?: ""
         val durationMs = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
-        val isPlaying = state?.state == PlaybackState.STATE_PLAYING
+        val isPlaying = state?.state == PlaybackState.STATE_PLAYING ||
+            state?.state == PlaybackState.STATE_BUFFERING
         val nowElapsed = SystemClock.elapsedRealtime()
         val lastUpdate = state?.lastPositionUpdateTime ?: 0L
         // When playing, lastPositionUpdateTime is the elapsedRealtime at which
         // `position` was sampled, so PositionResolver can continue from there.
         val sampledAt = if (isPlaying && lastUpdate > 0L && lastUpdate <= nowElapsed) lastUpdate else nowElapsed
         val rawPosition = state?.position ?: 0L
+        val playbackSpeed = state?.playbackSpeed?.takeIf { it.isFinite() && it > 0f } ?: 1f
 
         val snapshot = MediaSnapshot(
             title = title.trim(),
@@ -414,7 +470,8 @@ class IslandNotificationService : NotificationListenerService() {
             positionMs = rawPosition.coerceAtLeast(0L),
             durationMs = durationMs.coerceAtLeast(0L),
             sampledAtMs = sampledAt,
-            isPlaying = isPlaying
+            isPlaying = isPlaying,
+            playbackSpeed = playbackSpeed
         )
         container.onMediaSnapshot(snapshot)
 
@@ -433,38 +490,56 @@ class IslandNotificationService : NotificationListenerService() {
 
     private fun updateArtwork(metadata: MediaMetadata?) {
         if (metadata == null) {
-            artworkJob?.cancel()
-            artworkRequest = null
-            container.onArtwork(null)
+            clearArtwork()
             return
         }
+
+        val uriString = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)
+            ?: metadata.getString(MediaMetadata.METADATA_KEY_ART_URI)
+        val identity = artworkIdentity(metadata, uriString)
+        if (identity == artworkIdentity) return
+        artworkIdentity = identity
+        artworkJob?.cancel()
+
         val embedded = metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
             ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_ART)
         if (embedded != null) {
-            artworkJob?.cancel()
-            artworkRequest = null
             container.onArtwork(scaleBitmap(embedded).asImageBitmap())
             return
         }
-        val uriString = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)
-            ?: metadata.getString(MediaMetadata.METADATA_KEY_ART_URI)
         if (uriString.isNullOrBlank()) {
-            artworkJob?.cancel()
-            artworkRequest = null
             container.onArtwork(null)
             return
         }
-        if (uriString == artworkRequest) return
-        artworkRequest = uriString
-        artworkJob?.cancel()
         artworkJob = ioScope.launch {
             val decoded = decodeArtworkUri(uriString)
             withContext(Dispatchers.Main) {
-                if (!destroyed && artworkRequest == uriString) {
+                if (!destroyed && artworkIdentity == identity) {
                     container.onArtwork(decoded)
                 }
             }
         }
+    }
+
+    private fun artworkIdentity(metadata: MediaMetadata, uriString: String?): String =
+        listOf(
+            metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID).orEmpty(),
+            (metadata.getString(MediaMetadata.METADATA_KEY_TITLE)
+                ?: metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)).orEmpty().trim(),
+            (metadata.getString(MediaMetadata.METADATA_KEY_ARTIST)
+                ?: metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+                ?: metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)).orEmpty().trim(),
+            (metadata.getString(MediaMetadata.METADATA_KEY_ALBUM)
+                ?: metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_DESCRIPTION)).orEmpty().trim(),
+            metadata.getLong(MediaMetadata.METADATA_KEY_DURATION).toString(),
+            uriString.orEmpty()
+        ).joinToString(separator = "\u001f")
+
+    private fun clearArtwork() {
+        artworkJob?.cancel()
+        artworkJob = null
+        artworkIdentity = null
+        container.onArtwork(null)
     }
 
     private fun decodeArtworkUri(uriString: String): ImageBitmap? = try {
@@ -503,6 +578,7 @@ class IslandNotificationService : NotificationListenerService() {
     companion object {
         private const val TAG = "IslandNotification"
         private const val REBIND_DELAY_MS = 1_500L
+        private const val MAX_APP_LABEL_CACHE_ENTRIES = 128
         private const val MAX_ARTWORK_PX = 512
         private const val EXTRA_CHRONOMETER_COUNT_DOWN = "android.chronometerCountDown"
         private const val EXTRA_MEDIA_SESSION = "android.mediaSession"

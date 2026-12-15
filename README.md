@@ -14,8 +14,9 @@
 - **タイマー**: 通知の chronometer または `alarm` / `timer` / `stopwatch` カテゴリからタイマーを推定し、残り時間（または経過時間）を表示します。通知にアクションがあれば展開表示から実行できます。
 - **通知**: 通常通知のアプリアイコンを最大 4 件＋オーバーフロー件数で表示し、展開すると一覧から通知をタップして開けます。音楽再生中に新着通知が来ると、通知元アプリのアイコンと名前だけを一定時間表示します。
 - **設定画面**: 権限状態の確認と設定ジャンプ、オーバーレイの開始/停止、表示・歌詞設定、島の横・縦位置調整、Xiaomi（MIUI / HyperOS）向けの追加設定ボタンを備えます。
+- **選択アプリ中の非表示**: ゲームなど対象アプリを設定画面で選ぶと、そのアプリが前面にある間は島を隠します。初期状態は OFF で、対象判定には任意の「使用状況へのアクセス」が必要です。
 
-通常の表示優先度は **メディア（再生中のみ） > タイマー > 通知 > 待機** です。再生中に新着通知が来た場合だけ、通知元アプリ表示が一時的にメディア表示を置き換えます。下位の状態は展開表示のセカンダリ行に残ります。
+通常の表示優先度は **再生中メディア > タイマー > 一時停止中メディア > 通知 > 待機** です。再生中に新着通知が来た場合だけ、通知元アプリ表示が一時的にメディア表示を置き換えます。下位の状態は展開表示のセカンダリ行に残ります。
 
 ---
 
@@ -66,21 +67,21 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 1. `IslandNotificationService`（通知アクセス権限が必要）が通知とメディアセッションを監視し、`AppContainer` の `StateFlow` を更新します。
 2. `AppContainer` がメディアスナップショットの変化を `LyricsLookupService.update()` に渡します。同一トラックでは再検索しません。
 3. `StateCoordinator.resolve()` が各状態を統合し、`islandState` を生成します。歌詞・タイマー・通知は画面更新のたびに現在時刻から再計算されます。
-4. `IslandOverlayService` が `TYPE_APPLICATION_OVERLAY` の `ComposeView` で `DynamicIslandRoot` を描画します。ウィンドウは `WRAP_CONTENT`、`FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL`、ディスプレイカットアウト常時使用です。位置は設定画面から横 -80〜80dp、縦 0〜64dp の範囲で変更でき、既定は中央・上端から 8dp です。
-5. 島のティッカーは、歌詞表示中は約 30fps、メディア再生中またはタイマー動作中は 1 秒ごとに `tick()` を呼びます。停止・待機中はポーリングしません。展開時のサイズアニメーションは約 140ms です。
+4. `IslandOverlayService` が `TYPE_APPLICATION_OVERLAY` の `ComposeView` で `DynamicIslandRoot` を描画します。ウィンドウは画面幅 × 520dp の固定サイズで、島の矩形だけをタッチ領域として指定します。`FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL` とディスプレイカットアウト常時使用を設定し、位置は横 -80〜80dp、縦 0〜64dp（既定は中央・上端から 8dp）です。
+5. 展開・縮小はComposeの `AnimatedContent` とspring `SizeTransform` で行い、WindowManagerのウィンドウは毎フレームリサイズしません。歌詞表示中は約30fps、メディア再生中またはタイマー動作中は1秒ごとに `tick()` を呼び、停止・待機中はポーリングしません。30fpsの時刻収集は表示中の子Composableに閉じています。
 
 ### メディアと位置解決
 
 - メディアセッションは通知リスナーのコンポーネント権限で取得し、再生中セッションを優先して選択します。
 - 位置は `PlaybackState` のサンプル時刻（`lastPositionUpdateTime`）と単調時刻から補間し、0〜曲長にクランプします。一時停止中は進みません。
 - `PlaybackGate` は同一トラックで位置が 2 秒以上連続して進んだ場合に歌詞表示を許可し、一時停止・トラック変更・5 秒の停滞・シークバックで閉じます。OS の位置情報が古い/固着している間の誤同期を避けるためです。
-- メディアは **再生中（`STATE_PLAYING`）のときだけ** 島の主表示になります。一時停止中のメディアは表示されません。
-- アルバムアートは埋め込みビットマップまたは URI から取得し、長辺 512px 以下に縮小します。
+- 一時停止中も直近のメディアと操作ボタンを保持します。タイマーが動作中ならタイマーが優先され、メディアは展開時のセカンダリ行に残ります。
+- アルバムアートは埋め込みビットマップまたは URI から取得し、長辺 512px 以下に縮小します。同じトラックidentityでは再生状態の更新ごとに再スケール／再デコードしません。
 
 ### 歌詞パイプライン
 
-- **プロバイダー**: 同梱は LRCLIB のみです。`artist_name` / `track_name`（必須メタデータ）、`album_name`、`duration`（秒）を付けて `/api/get` を GET します。検索フォールバックはありません。
-- **トラック同一性**: アーティスト・タイトル・アルバムを小文字化・空白正規化し、曲長（秒）を加えたキーで判定します。タイトルかアーティストが空の場合は検索しません。
+- **プロバイダー**: 同梱は LRCLIB のみです。まず `/api/get` を試し、ミス時はアルバム名なしで再試行した後、`/api/search` の候補をランキングします。レスポンスが `instrumental` の場合は検索を打ち切ります。
+- **トラック同一性**: 正規化したアーティスト名・タイトルで判定し、アルバム名と曲長はidentityから除外します。タイトルかアーティストが空の場合は検索しません。
 - **検索の開始条件**: 同一キーが 2 秒（`settleMs`）継続した場合のみ検索します。キー変更・結果到着時に世代番号を照合し、古い曲の結果は破棄します。
 - **キャッシュ**: LRU 256 件（`providerId|identity` キー）。`Found` と決定的な `Miss` のみ保存し、`Failed` は保存しません。
 - **レート制限**: プロバイダーごとにトークンバケット（burst 10、以降 0.5 request/秒、1 リクエストで 1 トークン消費）。
@@ -109,9 +110,12 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 | `SYSTEM_ALERT_WINDOW` | 他アプリの上に島を表示 |
 | `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_SPECIAL_USE` | 常駐オーバーレイサービス（`specialUse`、サブタイプ説明を manifest に記載） |
 | `POST_NOTIFICATIONS` | Android 13+ で常駐通知を表示 |
-| `INTERNET` / `ACCESS_NETWORK_STATE` | LRCLIB への歌詞取得 |
+| `INTERNET` | LRCLIB への歌詞取得 |
 | `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | バッテリー最適化の除外をユーザーに依頼 |
 | `QUERY_ALL_PACKAGES` | 通知元アプリのラベル・アイコン解決（Google Play 外配布前提） |
+| `PACKAGE_USAGE_STATS` | 選択したアプリが前面にあるかの判定（機能を有効にした場合のみ） |
+
+`android:allowBackup="true"` は意図的に有効にしています。Androidのバックアップ／端末移行で、選択アプリなどのローカル設定を引き継げるようにするためです。アプリはアカウントや認証情報を保存しません。
 
 通知リスナー（`IslandNotificationService`）は `BIND_NOTIFICATION_LISTENER_SERVICE` 保護のサービスとして宣言しており、利用にはシステム設定での「通知へのアクセス」許可が必要です。
 
@@ -122,6 +126,7 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 3. カード「2. 通知へのアクセス」から通知リスナーを許可します（必要なら「リスナーを再バインド（MIUIの復旧用）」も使用）。
 4. 必要に応じて「常駐通知の表示権限を許可 (Android 13+)」から `POST_NOTIFICATIONS` を許可します。
 5. 「オーバーレイを開始」（またはスイッチ）を押します。オーバーレイ権限や通知アクセスが未許可の場合、開始ボタンは該当する設定画面を開きます。両方許可済みならフォアグラウンドサービスが開始されます。
+6. 選択アプリ中の非表示を使う場合は、設定で「選択したアプリを開いている間は隠す」を ON にして対象を選びます。表示される「使用状況へのアクセス」カードからシステム設定を開いて許可してください。許可がない／失効した場合や検知に失敗した場合は、島を表示する側に倒します。
 
 サービスは `START_STICKY` で動作し、終了時にフォアグラウンド通知とオーバーレイビューを除去します。設定画面の「オーバーレイを停止」またはスイッチで停止できます。
 
@@ -152,7 +157,9 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 | 歌詞を表示 | ON | ON/OFF | 即時 |
 | 単語同期の演出 | ON | ON/OFF | 即時 |
 | 何もないとき完全に隠す | OFF | ON/OFF | 即時（OFF の待機時は 32×20dp の黒いピルを表示） |
-| レート制限 | ON | ON/OFF | **保存のみ。現在の実装では `ProviderRateLimiter` は常に有効（burst 10、0.5 req/s）で生成されます** |
+| 歌詞検索のレート制限 | ON | ON/OFF | 即時（ON: burst 10、以降 0.5 request/秒。OFF: 制限なし） |
+| 選択したアプリ中は隠す | OFF | ON/OFF | 選択対象が前面の間だけ非表示。使用状況へのアクセスが必要 |
+| 非表示対象アプリ | 未選択 | インストール済みアプリ一覧 | トグルが ON のとき選択。対象が未選択なら隠しません |
 | プロバイダー タイムアウト | 8 秒 | 2〜20 秒 | 次回プロセス起動時（`AppContainer` 生成時）に読み込み |
 | 歌詞の最大表示行数 | 3 行 | 1〜5 行 | 即時 |
 | 歌詞フォントサイズ | 12sp | 9〜20sp | 即時 |
@@ -160,16 +167,29 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 | 島の横位置 | 0dp（中央） | -80〜80dp | 即時（オーバーレイ実行中も反映） |
 | 島の縦位置 | 8dp | 0〜64dp | 即時（オーバーレイ実行中も反映） |
 | キャッシュ件数 | 256 件 | 16〜512（保存値の補正範囲） | 設定画面に UI なし。`AppContainer` 生成時に読み込み |
-| プロバイダー優先度 | `lrclib` | — | 設定画面に UI なし。保存値のみ |
+| プロバイダー優先度 | `lrclib` | — | 設定画面に UI なし。現状は LRCLIB のみのため順位選択はありません |
+
+設定画面は `enableEdgeToEdge()` と `safeDrawingPadding()` を使い、Android 15 / targetSdk 35 の edge-to-edge 表示に対応しています。
 
 ### 島の操作
 
 - タップで折りたたみ／展開を切り替えます。
 - 設定画面の横・縦スライダーで保存位置を調整できます（横 -80〜80dp、縦 0〜64dp）。横ドラッグは従来どおり最大 ±56dp の一時的な視覚効果です。
-- 展開時のサイズアニメーションは約 140ms です。
+- 展開時はクロスフェードしながらspringでサイズが変わります。
 - 展開時のメディア表示にはアートワーク、曲情報、歌詞、シークバー、前後スキップ、再生/一時停止があります。
 - 展開時の通知一覧は行タップで通知を開きます（通知アクションボタンは一覧には表示しません）。
 - 待機時に「完全に隠す」が ON の場合、オーバーレイの中身は描画されません。
+
+### 島の表示・タッチの実機確認手順（未実施）
+
+Android実機でオーバーレイ権限と通知アクセス権限を許可して島を起動し、次を確認します。
+
+1. 島を折りたたみ／展開する操作を10回繰り返し、文字の重なり、段階的な跳び、シークバーのつまみ位置のずれがないか確認します。
+2. 島の左右の余白と、固定ウィンドウ内で島より下の領域をタップ・スワイプし、背面アプリのタップやスクロールが反応するか確認します。
+3. 島の内側をタップし、展開／折りたたみが反応するか確認します。
+4. Logcatで `IslandOverlayService` の `Touchable-region reflection unavailable` 警告が出ていないか確認します。タッチ領域の設定はAndroidの内部ViewTreeObserver APIへのreflectionを使うため、端末・OSごとに挙動を確認してください。
+
+このリポジトリのビルド環境では実機確認は行っていません。結果は端末名、Androidバージョン、タッチ透過・アニメーションの各結果とともに記録してください。
 
 ---
 
@@ -179,16 +199,16 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 
 ```bash
 ANDROID_HOME=/workspace/.android-sdk ANDROID_SDK_ROOT=/workspace/.android-sdk \
-  ./gradlew test assembleDebug --no-daemon
+  ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon
 ```
 
-- `test`: JVM 単体テスト（debug / release の unit test タスク）を実行します。
+- `:app:testDebugUnitTest`: debug の JVM 単体テストを実行します。
 - `assembleDebug`: `app/build/outputs/apk/debug/app-debug.apk` を生成します（デバッグ署名）。
 - リリースビルド種別は存在しますが、署名設定はなく、`isMinifyEnabled = false` です。リリースビルドや難読化は検証していません。
 
 ### 最終確認結果
 
-- 変更後に上記コマンドを実行し、**BUILD SUCCESSFUL（exit code 0）** を確認しました。debug / release の単体テストはそれぞれ 28 件、失敗・エラー・スキップなしです。
+- 変更後に上記コマンドを実行し、**BUILD SUCCESSFUL（exit code 0）** を確認しました。debug の単体テストは 53 件で、49 件成功・失敗 0 件・4 件 skip です。skip はローカルJUnit環境のAndroid `org.json` stubが機能しないため `LyricsProviderTest` が条件付きskipした4ケースです。`org.json` 依存は追加していません。
 - デバッグ APK: `app/build/outputs/apk/debug/app-debug.apk`。
 - 実機・エミュレータでのインストールや動作確認は行っていません（Xiaomi 実機は未接続）。instrumentation テストもありません。
 
@@ -196,20 +216,24 @@ ANDROID_HOME=/workspace/.android-sdk ANDROID_SDK_ROOT=/workspace/.android-sdk \
 
 ## テストカバレッジ
 
-JVM 単体テストは 5 ファイル・28 テストメソッドで、Android フレームワークに依存しないロジックを対象にしています。
+JVM 単体テストは 9 ファイル・53 ケースで、Android フレームワークに依存しないロジックを対象にしています。
 
 | ファイル | 件数 | 対象 |
 |---|---|---|
-| `lyrics/LyricsParserTest.kt` | 9 | LRC（複数スタンプ、offset、単語タグ、プレーン歌詞、不正値、行数上限）、KRC（XOR+zlib 展開、不正ヘッダー/破損、展開サイズ上限）、TTML（行・単語・背景ボーカル、不正 XML、深いネスト、DOCTYPE/外部エンティティ拒否） |
-| `lyrics/LyricsSyncTest.kt` | 4 | `PositionResolver` の補間・クランプ・一時停止、`LyricsTimeline` の行選択・間奏・背景行除外・境界、`PlaybackGate` の開閉条件 |
-| `lyrics/LyricsRankingTest.kt` | 3 | 曲長不一致・曲長超過候補の除外、タイミングずれ候補の除外、単一候補の採用、優先度・単語同期による順位付け |
-| `lyrics/LyricsLookupTest.kt` | 9 | 2 秒 settle、同一キーの再検索抑止、曲変更時の進行中結果破棄、キャッシュヒット、レート制限（burst 1 と既定 burst 10/0.5 req/s）、レースの全応答・最初の Found 後 2 秒・12 秒締切、終了処理の安全性 |
-| `domain/StateCoordinatorTest.kt` | 3 | 再生中の通知元アプリのみ表示・期限後の音楽復帰、通知がない再生中の音楽優先、再生停止時の通常通知表示 |
+| `core/foreground/ForegroundAppTrackerTest.kt` | 8 | 前面イベントの追跡、選択アプリによる非表示判定、権限なし・検知失敗時のfail-open |
+| `domain/StateCoordinatorTest.kt` | 4 | 再生中メディア、通知元の一時表示、一時停止メディアとタイマーの優先順位 |
+| `domain/TimerDetectorTest.kt` | 2 | 通知からのタイマー検出と誤検出防止 |
+| `lyrics/LyricsParserTest.kt` | 9 | LRC/KRC/TTMLの解析、安全上限、不正XML、外部エンティティ拒否 |
+| `lyrics/LyricsProviderTest.kt` | 4（skip） | アルバムなし再試行、`/api/search` フォールバック、instrumental、エスケープ文字。Android `org.json` が使えないローカルstub環境では全4ケースをskip |
+| `lyrics/LyricsRankingTest.kt` | 4 | 候補曲長・同期品質・プロバイダー優先度のランキング |
+| `lyrics/LyricsSyncTest.kt` | 7 | 位置補間、再生速度、一時停止、歌詞行、PlaybackGate |
+| `lyrics/LyricsLookupTest.kt` | 14 | identity、settle、ミスTTL、Failed再試行、Found格上げ、rate limiter、race、終了処理 |
+| `lyrics/LyricsTrackIdentityTest.kt` | 1 | アーティスト・曲名のidentity正規化 |
 
 ### テストで未カバーの範囲
 
 - Android フレームワーク層: `IslandNotificationService`、`IslandOverlayService`、`MainActivity`、通知/メディアセッション収集、`WindowManager`、`SharedPreferences`、Compose UI（`DynamicIslandComposables`、`LyricsView` の単語ハイライト／マーキー描画）
-- `LrcLibProvider` の HTTP 通信と JSON 文字列抽出、`UrlConnectionHttpClient`
+- `LrcLibProvider` の実HTTP通信とAndroid framework `org.json` 実装（ローカル単体テストではAPI応答ケースをskip）
 - `StateCoordinator` のタイマーを含む複合状態、`TimerDetector` のタイマー推定
 - `AppContainer` の配線（キャッシュ・レート制限・設定反映を含む）
 - 実機での MIUI/HyperOS 挙動、オーバーレイ表示、通知リスナー、メディアセッション、LRCLIB への実通信
@@ -219,16 +243,15 @@ JVM 単体テストは 5 ファイル・28 テストメソッドで、Android �
 ## 既知の制限・注意事項
 
 - **実機未検証**: Xiaomi 13T での表示位置（カメラ穴との重なり）、MIUI の権限画面・バッテリー制限・自動起動・通知リスナー切断挙動は検証していません。
-- **レート制限設定が未接続**: 設定の「レート制限」トグルは保存されますが、`AppContainer` は `ProviderRateLimiter` を既定の有効状態で生成するため、OFF にしても実際の制限は解除されません。
 - **タイムアウトは次回起動時反映**: プロバイダータイムアウトは `AppContainer` 生成時に一度だけ読み込まれます。キャッシュ件数とプロバイダー優先度は設定画面から変更できません。
-- **プロバイダーは LRCLIB のみ**: 歌詞は `/api/get` の完全一致検索のみで、曲名検索や別プロバイダーへのフォールバックはありません。ネットワーク不通・404・タイムアウト時は歌詞なし表示（曲名・アーティスト表示）になります。
+- **プロバイダーは LRCLIB のみ**: `/api/get` ミス時にはアルバムなし再試行と `/api/search` を行いますが、別プロバイダーへのフォールバックはありません。ネットワーク不通・404・タイムアウト時は歌詞なし表示（曲名・アーティスト表示）になります。
 - **プレーン歌詞は表示されない**: 同期歌詞がない場合、取得したプレーン歌詞は島に描画されません。
 - **KRC / TTML は未接続**: パーサーとテストはありますが、これらを返すプロバイダーは同梱していません。
 - **LRCLIB の JSON 抽出は簡易実装**: 依存を増やさないための文字列走査であり、完全な JSON パーサーではありません。
-- **一時停止中のメディアは島に出ない**: 再生中のみメディアが主表示になります。
+- **一時停止中は歌詞を表示しない**: メディア情報と操作ボタンは残りますが、歌詞は再生中かつPlaybackGateが開いている間だけ表示します。
 - **タイマー検出は通知依存**: 通知の chronometer / カテゴリに依存するため、対象アプリがその形式の通知を出さない場合は検出できません。一時停止の検出、0 秒到達時の自動消去、アラームの鳴動処理は行いません。`alarm` カテゴリはカウントダウン扱いになるヒューリスティックです。
 - **通知の新着表示**: 新着の一時表示は進行中・メディアスタイル通知では行われません。展開通知一覧には通知アクションを表示しません。
 - **ドラッグ操作は視覚効果のみ**: 横ドラッグは一時的に島を動かし、離すと設定済みの位置に戻ります。保存位置の調整は設定画面のスライダーを使います。
-- **アイコンキャッシュ**: アプリアイコンはメモリ内 `HashMap` に保持され、上限や永続化はありません。
+- **アイコン／ラベル解決**: PackageManager照会はバックグラウンドで行い、アイコンとラベルのメモリcacheはそれぞれ最大128件です。cacheは永続化しません。
 - **フォアグラウンドサービス**: 通知権限がない場合、Android 13+ では常駐通知が表示されないことがあります。MIUI の省電力設定によりサービスやリスナーが停止される可能性があります。
 - **対象外**: Google Play 配布（`QUERY_ALL_PACKAGES` を使用）、リリース署名・最適化、多言語対応（画面は主に日本語、文字列リソースの一部は英語）、タブレット/横向き最適化。

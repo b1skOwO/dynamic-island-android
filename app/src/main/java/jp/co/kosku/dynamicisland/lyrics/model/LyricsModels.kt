@@ -28,7 +28,12 @@ data class Lyrics(
 
 /** Result of a provider fetch. Miss and Failed are distinct by design. */
 sealed interface FetchResult {
-    data class Found(val providerId: String, val lyrics: Lyrics) : FetchResult
+    data class Found(
+        val providerId: String,
+        val lyrics: Lyrics,
+        /** Actual provider candidate duration, when supplied by the source. */
+        val durationMs: Long? = null
+    ) : FetchResult
     data class Miss(val providerId: String, val reason: String = "NotFound") : FetchResult
     data class Failed(val providerId: String, val error: String) : FetchResult
 }

@@ -2,6 +2,7 @@ package jp.co.kosku.dynamicisland.domain.model
 
 import jp.co.kosku.dynamicisland.lyrics.model.LyricsUiState
 import jp.co.kosku.dynamicisland.lyrics.model.MediaSnapshot
+import jp.co.kosku.dynamicisland.lyrics.sync.LyricsTimeline
 
 /** A notification surfaced inside the island. */
 data class AppNotificationItem(
@@ -66,9 +67,11 @@ sealed interface IslandContent {
         val snapshot: MediaSnapshot,
         val lyricsUiState: LyricsUiState,
         val actions: MediaActions = MediaActions(),
-        val hasArtwork: Boolean = false
+        val hasArtwork: Boolean = false,
+        val timeline: LyricsTimeline? = null
     ) : IslandContent {
-        override val priority: Int = 1
+        override val priority: Int
+            get() = if (snapshot.isPlaying) 1 else 3
     }
 
     data class Timer(

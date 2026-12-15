@@ -41,7 +41,9 @@ object StateCoordinator {
 
     fun resolve(input: IslandInput): IslandUiState {
         val mediaContent = buildMedia(input)
-        if (input.headsUp != null && mediaContent != null) {
+        val timerContent = buildTimer(input)
+        val notificationContent = buildNotifications(input)
+        if (input.headsUp != null && mediaContent != null && input.media?.isPlaying == true) {
             return IslandUiState(
                 primary = IslandContent.Notifications(
                     items = emptyList(),
@@ -51,11 +53,13 @@ object StateCoordinator {
                 )
             )
         }
-        val timerContent = buildTimer(input)
-        val notificationContent = buildNotifications(input)
 
         val available = listOfNotNull(mediaContent, timerContent, notificationContent)
-        val primary: IslandContent = available.minByOrNull { it.priority }
+        val primary: IslandContent = if (input.headsUp != null && mediaContent != null) {
+            notificationContent ?: mediaContent
+        } else {
+            available.minByOrNull { it.priority }
+        }
             ?: IslandContent.Idle(hideCompletely = input.hideWhenIdle)
         val secondary = available.filter { it !== primary }.sortedBy { it.priority }
 
@@ -64,18 +68,18 @@ object StateCoordinator {
 
     fun buildMedia(input: IslandInput): IslandContent.Media? {
         val snapshot = input.media ?: return null
-        // Media is only the primary state while a session is actually playing.
-        if (!snapshot.isPlaying) return null
         return IslandContent.Media(
             snapshot = snapshot,
             lyricsUiState = buildLyricsUi(input),
-            actions = input.mediaActions.copy(isPlaying = true),
-            hasArtwork = input.hasArtwork
+            actions = input.mediaActions.copy(isPlaying = snapshot.isPlaying),
+            hasArtwork = input.hasArtwork,
+            timeline = input.timeline
         )
     }
 
     fun buildLyricsUi(input: IslandInput): LyricsUiState {
         val snapshot = input.media ?: return LyricsUiState.Hidden
+        if (!snapshot.isPlaying) return LyricsUiState.Hidden
         val lyrics = input.lyrics ?: return LyricsUiState.Hidden
         if (!lyrics.isSynced) return LyricsUiState.Hidden
         if (!input.playbackGateOpen) return LyricsUiState.Hidden

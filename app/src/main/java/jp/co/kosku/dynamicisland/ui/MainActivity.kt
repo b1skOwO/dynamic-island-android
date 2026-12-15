@@ -14,6 +14,7 @@ import android.service.notification.NotificationListenerService
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -56,6 +58,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import jp.co.kosku.dynamicisland.AppContainer
 import jp.co.kosku.dynamicisland.DynamicIslandApp
+import jp.co.kosku.dynamicisland.core.foreground.hasUsageStatsAccess
 import jp.co.kosku.dynamicisland.domain.model.IslandContent
 import jp.co.kosku.dynamicisland.domain.model.IslandUiState
 import jp.co.kosku.dynamicisland.service.IslandNotificationService
@@ -84,10 +87,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         val container = (application as DynamicIslandApp).container
         setContent {
             MaterialTheme(colorScheme = AppColorScheme) {
-                Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                Surface(modifier = Modifier.fillMaxSize().safeDrawingPadding(), color = MaterialTheme.colorScheme.background) {
                     SettingsScreen(container)
                 }
             }
@@ -122,6 +126,8 @@ private fun SettingsScreen(container: AppContainer) {
     var listenerGranted by remember { mutableStateOf(isListenerGranted(context)) }
     var notificationsGranted by remember { mutableStateOf(isNotificationPermissionGranted(context)) }
     var batteryIgnored by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
+    var usageAccessGranted by remember { mutableStateOf(hasUsageStatsAccess(context)) }
+    var showHiddenAppsPicker by remember { mutableStateOf(false) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -134,6 +140,7 @@ private fun SettingsScreen(container: AppContainer) {
                 listenerGranted = isListenerGranted(context)
                 notificationsGranted = isNotificationPermissionGranted(context)
                 batteryIgnored = isIgnoringBatteryOptimizations(context)
+                usageAccessGranted = hasUsageStatsAccess(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -323,6 +330,24 @@ private fun SettingsScreen(container: AppContainer) {
                     checked = settings.hideWhenIdle,
                     onCheckedChange = { container.settings.setHideWhenIdle(it) }
                 )
+                SwitchRow(
+                    title = "選択したアプリを開いている間は隠す",
+                    subtitle = "ゲームなど、アプリ一覧で選んだアプリが前面にある間に非表示",
+                    checked = settings.hideWhenSelectedAppOpen,
+                    onCheckedChange = { container.settings.setHideWhenSelectedAppOpen(it) }
+                )
+                if (settings.hideWhenSelectedAppOpen) {
+                    OutlinedButton(onClick = { showHiddenAppsPicker = true }) {
+                        Text("非表示にするアプリを選択（${settings.hiddenAppPackages.size}）")
+                    }
+                    if (settings.hiddenAppPackages.isEmpty()) {
+                        Text(
+                            text = "非表示にするアプリが未選択です。アプリを選択してください。",
+                            fontSize = 11.sp,
+                            color = TextMutedColor
+                        )
+                    }
+                }
                 SliderRow(
                     title = "アイランドの横位置",
                     valueLabel = "${settings.offsetXDp} dp",
@@ -340,8 +365,8 @@ private fun SettingsScreen(container: AppContainer) {
                     onValueChange = { container.settings.setOffsetYDp(it.toInt()) }
                 )
                 SwitchRow(
-                    title = "レート制限（次回起動時に反映）",
-                    subtitle = "プロバイダーごとに burst 10、以降 0.5 request/秒",
+                    title = "歌詞検索のレート制限",
+                    subtitle = "ON：最初の10回は即時、その後0.5回/秒。OFF：制限なし",
                     checked = settings.rateLimitEnabled,
                     onCheckedChange = { container.settings.setRateLimitEnabled(it) }
                 )
@@ -378,6 +403,23 @@ private fun SettingsScreen(container: AppContainer) {
                     onValueChange = { container.settings.setHeadsUpDurationMs(it.toLong()) }
                 )
             }
+        }
+
+        if (settings.hideWhenSelectedAppOpen && !usageAccessGranted) {
+            PermissionCard(
+                title = "使用状況へのアクセス",
+                description = "選択したアプリが前面にあるか判定するために必要です。判定は端末内で行います。",
+                granted = false,
+                buttonLabel = "設定を開く",
+                onClick = { openUsageAccessSettings(context) }
+            )
+        }
+        if (showHiddenAppsPicker) {
+            HiddenAppsPickerDialog(
+                selectedPackageIds = settings.hiddenAppPackages,
+                onSelectionChanged = { container.settings.setHiddenAppPackages(it) },
+                onDismissRequest = { showHiddenAppsPicker = false }
+            )
         }
 
         // ---- Notes ----
@@ -550,6 +592,17 @@ private fun openOverlaySettings(context: Context) {
         Uri.parse("package:${context.packageName}")
     )
     launchSafely(context, direct, Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+}
+
+private fun openUsageAccessSettings(context: Context) {
+    val direct = Intent(
+        Settings.ACTION_USAGE_ACCESS_SETTINGS,
+        Uri.parse("package:${context.packageName}")
+    )
+    val usageAccessSettings = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
+    if (!launchSafely(context, direct, usageAccessSettings)) {
+        launchSafely(context, Intent(Settings.ACTION_SETTINGS), null)
+    }
 }
 
 private fun openNotificationAccessSettings(context: Context) {

@@ -10,9 +10,10 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- LRCLIB lyrics lookups -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Battery optimization prompt on Xiaomi / MIUI -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- Optional special access for local foreground-app detection. -->
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
     <!--
         Needed to resolve app labels/icons for notifications posted by arbitrary
         apps. This build is distributed outside Google Play, where
@@ -22,6 +23,7 @@
         tools:ignore="QueryAllPackagesPermission"
         xmlns:tools="http://schemas.android.com/tools" />
 
+    <!-- Keep Android backup/restore enabled so local user settings can migrate with the device. -->
     <application
         android:name=".DynamicIslandApp"
         android:allowBackup="true"

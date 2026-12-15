@@ -6,6 +6,7 @@ import jp.co.kosku.dynamicisland.lyrics.cache.ProviderRateLimiter
 import jp.co.kosku.dynamicisland.lyrics.lookup.LyricsLookupRace
 import jp.co.kosku.dynamicisland.lyrics.lookup.LyricsLookupService
 import jp.co.kosku.dynamicisland.lyrics.model.FetchResult
+import jp.co.kosku.dynamicisland.lyrics.model.Lyrics
 import jp.co.kosku.dynamicisland.lyrics.model.LookupState
 import jp.co.kosku.dynamicisland.lyrics.provider.LyricsProvider
 import kotlinx.coroutines.delay
@@ -59,11 +60,95 @@ class LyricsLookupTest {
         advanceUntilIdle()
         assertEquals(1, calls[0])
 
-        // Changing only the duration changes the identity and triggers a new search.
-        lookup.update(snap.copy(durationMs = 201_000))
+        // Album and duration differences do not change lookup identity.
+        lookup.update(snap.copy(album = "Different edition", durationMs = 201_000))
+        advanceUntilIdle()
+        assertEquals(1, calls[0])
+
+        lookup.close()
+    }
+
+    @Test
+    fun failedProviderRetriesOncePerIdentityAndReopensForNewIdentity() = runTest {
+        val calls = IntArray(1)
+        val provider = FakeProvider("p", counter = calls) { currentTrack ->
+            if (currentTrack.title == "Next") found("p", lines(10_000))
+            else FetchResult.Failed("p", "offline")
+        }
+        val lookup = service(this, listOf(provider))
+        val failedSnapshot = snapshot(title = "Failed identity")
+
+        lookup.update(failedSnapshot)
+        advanceUntilIdle()
+        assertEquals("initial fetch plus one delayed retry", 2, calls[0])
+
+        repeat(3) {
+            lookup.update(failedSnapshot)
+            advanceTimeBy(10_001)
+            advanceUntilIdle()
+        }
+        assertEquals("same identity must not retry again", 2, calls[0])
+
+        lookup.update(snapshot(title = "Next"))
+        advanceUntilIdle()
+        assertEquals("a new identity gets a fresh lookup", 3, calls[0])
+        assertTrue(lookup.state.value is LookupState.Found)
+        lookup.close()
+    }
+
+    @Test
+    fun missAfterFailedRetryExpiresAndAllowsRefresh() = runTest {
+        val calls = IntArray(1)
+        val cache = LyricsCache(clock = testClock(this), missTtlMs = 1_000)
+        val provider = FakeProvider("p", counter = calls) {
+            when (calls[0]) {
+                1 -> FetchResult.Failed("p", "temporary")
+                2 -> FetchResult.Miss("p", "not-found")
+                else -> found("p", lines(10_000))
+            }
+        }
+        val lookup = service(this, listOf(provider), cache = cache)
+        val snap = snapshot(title = "TTL refresh")
+
+        lookup.update(snap)
         advanceUntilIdle()
         assertEquals(2, calls[0])
+        assertTrue(lookup.state.value is LookupState.NotFound)
 
+        advanceTimeBy(10_001)
+        lookup.update(snap)
+        advanceUntilIdle()
+        assertEquals("expired Miss is searched again", 3, calls[0])
+        assertTrue(lookup.state.value is LookupState.Found)
+        lookup.close()
+    }
+
+    @Test
+    fun plainFoundCanUpgradeWithoutRetryingExhaustedProvider() = runTest {
+        val plainCalls = IntArray(1)
+        val failedCalls = IntArray(1)
+        val plainProvider = FakeProvider("plain", priority = 0, counter = plainCalls) {
+            if (plainCalls[0] == 1) FetchResult.Found("plain", Lyrics(plainText = "plain lyrics"))
+            else found("plain", lines(10_000, 20_000))
+        }
+        val failedProvider = FakeProvider("failed", priority = 1, counter = failedCalls) {
+            FetchResult.Failed("failed", "offline")
+        }
+        val lookup = service(this, listOf(plainProvider, failedProvider))
+        val snap = snapshot(title = "Upgrade plain lyrics")
+
+        lookup.update(snap)
+        advanceUntilIdle()
+        assertEquals(1, plainCalls[0])
+        assertEquals("one initial failure plus one retry", 2, failedCalls[0])
+        assertTrue((lookup.state.value as LookupState.Found).lyrics.isSynced.not())
+
+        advanceTimeBy(10_001)
+        lookup.update(snap)
+        advanceUntilIdle()
+        assertEquals("plain Found remains eligible for promotion", 2, plainCalls[0])
+        assertEquals("exhausted provider remains suppressed", 2, failedCalls[0])
+        assertTrue((lookup.state.value as LookupState.Found).lyrics.isSynced)
         lookup.close()
     }
 
@@ -148,6 +233,21 @@ class LyricsLookupTest {
     }
 
     @Test
+    fun rateLimiterSettingCanToggleAtRuntime() {
+        val limiter = ProviderRateLimiter({ 0L }, burst = 1.0, refillPerSecond = 0.2)
+        assertTrue(limiter.tryAcquire("p"))
+        assertTrue(!limiter.tryAcquire("p"))
+
+        limiter.setEnabled(false)
+        assertTrue(limiter.tryAcquire("p"))
+        assertTrue(limiter.tryAcquire("p"))
+
+        limiter.setEnabled(true)
+        assertTrue("re-enabled limiter starts with a fresh bucket", limiter.tryAcquire("p"))
+        assertTrue(!limiter.tryAcquire("p"))
+    }
+
+    @Test
     fun race_returnsAfterAllProvidersRespond() = runTest {
         val clock = testClock(this)
         val race = LyricsLookupRace()
@@ -161,6 +261,22 @@ class LyricsLookupTest {
         assertEquals(2, outcome.results.size)
         assertNotNull(outcome.best)
         assertTrue(testScheduler.currentTime < 1_000)
+    }
+
+    @Test
+    fun race_keepsNullProviderDurationInsteadOfEstimatedDurations() = runTest {
+        val clock = testClock(this)
+        val race = LyricsLookupRace()
+        val attempts = listOf(
+            LyricsLookupRace.Attempt("p", 0, 100_000L) {
+                FetchResult.Found("p", lines(10_000, 20_000), durationMs = null)
+            }
+        )
+
+        val outcome = race.run(track(durationMs = 200_000L), attempts, clock)
+        val best = outcome.best
+        assertNotNull(best)
+        assertNull(best?.durationMs)
     }
 
     @Test

@@ -1,18 +1,19 @@
 package jp.co.kosku.dynamicisland.lyrics.sync
 
 import jp.co.kosku.dynamicisland.lyrics.model.MediaSnapshot
+import kotlin.math.roundToLong
 
 /**
- * Interpolates the playback position from a snapshot taken at [MediaSnapshot.sampledAtMs].
- * Paused snapshots never advance.
+ * Interpolates playback position from a sample taken at [MediaSnapshot.sampledAtMs].
+ * The media player's reported speed is applied; paused/invalid-speed snapshots never advance.
  */
 object PositionResolver {
-
     fun resolve(snapshot: MediaSnapshot, nowMs: Long): Long {
         var position = snapshot.positionMs
         if (snapshot.isPlaying) {
-            val delta = nowMs - snapshot.sampledAtMs
-            if (delta > 0) position += delta
+            val deltaMs = (nowMs - snapshot.sampledAtMs).coerceAtLeast(0L)
+            val speed = snapshot.playbackSpeed.takeIf { it.isFinite() && it > 0f } ?: 1f
+            position += (deltaMs * speed).roundToLong()
         }
         if (position < 0L) position = 0L
         val duration = snapshot.durationMs

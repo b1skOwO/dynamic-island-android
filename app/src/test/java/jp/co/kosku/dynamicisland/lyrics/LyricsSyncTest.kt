@@ -72,26 +72,71 @@ class LyricsSyncTest {
     @Test
     fun playbackGateOpensAfterContinuousAdvanceAndClosesOnPauseChangeOrStall() {
         val gate = PlaybackGate(requiredAdvanceMs = 2_000, stallTimeoutMs = 5_000)
-        // first sighting: baseline only
-        assertFalse(gate.update("id", 1_000, 0, true))
-        // advancing but < 2s
-        assertFalse(gate.update("id", 1_500, 1_000, true))
-        // 2s of continuous progress
-        assertTrue(gate.update("id", 2_500, 2_000, true))
+        // First raw OS sample is a baseline; the same sample cannot open the gate.
+        assertFalse(gate.update("id", 1_000, sampledAtMs = 0, nowMs = 0, isPlaying = true))
+        assertFalse(gate.update("id", 1_500, sampledAtMs = 1_000, nowMs = 1_000, isPlaying = true))
+        assertFalse(gate.update("id", 2_500, sampledAtMs = 2_000, nowMs = 2_000, isPlaying = true))
+        assertTrue(gate.update("id", 3_500, sampledAtMs = 3_000, nowMs = 3_000, isPlaying = true))
 
         // pause closes
-        assertFalse(gate.update("id", 2_500, 3_000, false))
+        assertFalse(gate.update("id", 3_500, sampledAtMs = 4_000, nowMs = 4_000, isPlaying = false))
         assertFalse(gate.isOpen)
 
         // resume: measurement restarts
-        assertFalse(gate.update("id", 3_000, 4_000, true))
-        assertTrue(gate.update("id", 5_000, 6_000, true))
+        assertFalse(gate.update("id", 4_000, sampledAtMs = 5_000, nowMs = 5_000, isPlaying = true))
+        assertTrue(gate.update("id", 6_000, sampledAtMs = 7_000, nowMs = 7_000, isPlaying = true))
 
         // stalled position for 5s closes
-        assertFalse(gate.update("id", 5_000, 12_000, true))
+        assertFalse(gate.update("id", 6_000, sampledAtMs = 7_000, nowMs = 12_000, isPlaying = true))
 
         // track change closes immediately
-        assertFalse(gate.update("id2", 0, 13_000, true))
+        assertFalse(gate.update("id2", 0, sampledAtMs = 13_000, nowMs = 13_000, isPlaying = true))
+        assertFalse(gate.isOpen)
+    }
+
+    @Test
+    fun playbackGateIgnoresDuplicateAndUnchangedSamplesAndClosesOnSilentStall() {
+        val gate = PlaybackGate(requiredAdvanceMs = 2_000, stallTimeoutMs = 5_000)
+        assertFalse(gate.update("id", 1_000, sampledAtMs = 0, nowMs = 0, isPlaying = true))
+
+        // Position changes without a new sample timestamp are not trusted.
+        assertFalse(gate.update("id", 2_000, sampledAtMs = 0, nowMs = 1_000, isPlaying = true))
+        // A new sample with the same position breaks the progress streak.
+        assertFalse(gate.update("id", 1_000, sampledAtMs = 1_000, nowMs = 1_000, isPlaying = true))
+        assertFalse(gate.update("id", 2_000, sampledAtMs = 2_000, nowMs = 2_000, isPlaying = true))
+        assertFalse(gate.update("id", 3_000, sampledAtMs = 3_000, nowMs = 3_000, isPlaying = true))
+        assertTrue(gate.update("id", 4_000, sampledAtMs = 4_000, nowMs = 4_000, isPlaying = true))
+
+        // Ticker repeats the stale sample; five seconds without progress closes it.
+        assertFalse(gate.update("id", 4_000, sampledAtMs = 4_000, nowMs = 9_000, isPlaying = true))
+    }
+
+    @Test
+    fun playbackGateTreatsLargeForwardAndBackwardJumpsAsSeeks() {
+        val gate = PlaybackGate(requiredAdvanceMs = 2_000, stallTimeoutMs = 5_000)
+        assertFalse(gate.update("id", 1_000, sampledAtMs = 0, nowMs = 0, isPlaying = true))
+
+        // A forward jump too large for the sample interval is a seek, not progress.
+        assertFalse(gate.update("id", 60_000, sampledAtMs = 1_000, nowMs = 1_000, isPlaying = true))
+        assertFalse(gate.update("id", 61_000, sampledAtMs = 2_000, nowMs = 2_000, isPlaying = true))
+        assertTrue(gate.update("id", 63_000, sampledAtMs = 4_000, nowMs = 4_000, isPlaying = true))
+
+        // A backward seek closes immediately and requires fresh progress again.
+        assertFalse(gate.update("id", 20_000, sampledAtMs = 5_000, nowMs = 5_000, isPlaying = true))
+        assertFalse(gate.update("id", 21_000, sampledAtMs = 6_000, nowMs = 6_000, isPlaying = true))
+        assertTrue(gate.update("id", 23_000, sampledAtMs = 8_000, nowMs = 8_000, isPlaying = true))
+    }
+
+    @Test
+    fun playbackGateDoesNotReopenFromAnAlreadyStaleProgressSample() {
+        val gate = PlaybackGate(requiredAdvanceMs = 2_000, stallTimeoutMs = 5_000)
+        assertFalse(gate.update("id", 0, sampledAtMs = 0, nowMs = 0, isPlaying = true))
+        assertFalse(gate.update("id", 1_000, sampledAtMs = 1_000, nowMs = 1_000, isPlaying = true))
+        assertFalse(gate.update("id", 2_000, sampledAtMs = 2_000, nowMs = 2_000, isPlaying = true))
+        assertTrue(gate.update("id", 3_000, sampledAtMs = 3_000, nowMs = 3_000, isPlaying = true))
+
+        // The sample itself is new, but arrives after the previous progress is stale.
+        assertFalse(gate.update("id", 4_000, sampledAtMs = 3_500, nowMs = 10_000, isPlaying = true))
         assertFalse(gate.isOpen)
     }
 

@@ -17,7 +17,7 @@ class LyricsRankingTest {
     private fun candidate(
         id: String,
         priority: Int = 0,
-        durationMs: Long = 200_000L,
+        durationMs: Long? = 200_000L,
         starts: List<Long>,
         wordSync: Boolean = false
     ): LyricsCandidate {
@@ -50,6 +50,18 @@ class LyricsRankingTest {
         assertEquals("good", ranked[0].candidate.providerId)
         assertFalse(LyricsRanker.isStructurallyValid(track, wrongDuration))
         assertFalse(LyricsRanker.isStructurallyValid(track, overrun))
+    }
+
+    @Test
+    fun candidateWithUnknownDurationIsAcceptedWithoutBackfill() {
+        val track = track(durationMs = 200_000L)
+        val unknown = candidate("unknown", durationMs = null, starts = listOf(10_000, 20_000))
+
+        val ranked = LyricsRanker.rank(track, listOf(unknown))
+        assertEquals(1, ranked.size)
+        assertEquals(0L, ranked[0].durationDeltaMs)
+        assertNull(ranked[0].candidate.durationMs)
+        assertTrue(LyricsRanker.isStructurallyValid(track, unknown))
     }
 
     @Test

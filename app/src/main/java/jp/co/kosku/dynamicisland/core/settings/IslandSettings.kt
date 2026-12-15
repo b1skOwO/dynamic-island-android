@@ -17,7 +17,9 @@ data class IslandSettingsState(
     val fontSizeSp: Int = 12,
     val headsUpDurationMs: Long = 3_000L,
     val offsetXDp: Int = 0,
-    val offsetYDp: Int = 8
+    val offsetYDp: Int = 8,
+    val hideWhenSelectedAppOpen: Boolean = false,
+    val hiddenAppPackages: Set<String> = emptySet()
 )
 
 /**
@@ -48,7 +50,9 @@ class IslandSettings(context: Context) {
         fontSizeSp = prefs.getInt(KEY_FONT_SIZE, 12).coerceIn(9, 20),
         headsUpDurationMs = prefs.getLong(KEY_HEADSUP, 3_000L).coerceIn(1_000L, 8_000L),
         offsetXDp = prefs.getInt(KEY_OFFSET_X, 0).coerceIn(-80, 80),
-        offsetYDp = prefs.getInt(KEY_OFFSET_Y, 8).coerceIn(0, 64)
+        offsetYDp = prefs.getInt(KEY_OFFSET_Y, 8).coerceIn(0, 64),
+        hideWhenSelectedAppOpen = prefs.getBoolean(KEY_HIDE_WHEN_SELECTED_APP_OPEN, false),
+        hiddenAppPackages = prefs.getStringSet(KEY_HIDDEN_APP_PACKAGES, emptySet())?.toSet().orEmpty()
     )
 
     fun setLyricsEnabled(enabled: Boolean) = update { it.copy(lyricsEnabled = enabled) }
@@ -61,6 +65,8 @@ class IslandSettings(context: Context) {
     fun setHeadsUpDurationMs(value: Long) = update { it.copy(headsUpDurationMs = value.coerceIn(1_000L, 8_000L)) }
     fun setOffsetXDp(value: Int) = update { it.copy(offsetXDp = value.coerceIn(-80, 80)) }
     fun setOffsetYDp(value: Int) = update { it.copy(offsetYDp = value.coerceIn(0, 64)) }
+    fun setHideWhenSelectedAppOpen(enabled: Boolean) = update { it.copy(hideWhenSelectedAppOpen = enabled) }
+    fun setHiddenAppPackages(packages: Set<String>) = update { it.copy(hiddenAppPackages = packages.toSet()) }
 
     private inline fun update(transform: (IslandSettingsState) -> IslandSettingsState) {
         val next = transform(_state.value)
@@ -77,6 +83,8 @@ class IslandSettings(context: Context) {
             .putLong(KEY_HEADSUP, next.headsUpDurationMs)
             .putInt(KEY_OFFSET_X, next.offsetXDp)
             .putInt(KEY_OFFSET_Y, next.offsetYDp)
+            .putBoolean(KEY_HIDE_WHEN_SELECTED_APP_OPEN, next.hideWhenSelectedAppOpen)
+            .putStringSet(KEY_HIDDEN_APP_PACKAGES, next.hiddenAppPackages.toSet())
             .apply()
         _state.value = next
     }
@@ -95,5 +103,7 @@ class IslandSettings(context: Context) {
         private const val KEY_HEADSUP = "headsup_duration"
         private const val KEY_OFFSET_X = "offset_x"
         private const val KEY_OFFSET_Y = "offset_y"
+        private const val KEY_HIDE_WHEN_SELECTED_APP_OPEN = "hide_when_selected_app_open"
+        private const val KEY_HIDDEN_APP_PACKAGES = "hidden_app_packages"
     }
 }

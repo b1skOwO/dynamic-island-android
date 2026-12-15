@@ -1,7 +1,13 @@
 package jp.co.kosku.dynamicisland.ui.island
 
-import androidx.compose.animation.animateContentSize
+import android.graphics.Rect
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -39,6 +45,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -54,6 +61,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -74,6 +83,7 @@ import jp.co.kosku.dynamicisland.ui.lyrics.CollapsedLyricLine
 import jp.co.kosku.dynamicisland.ui.lyrics.LyricsView
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 import java.util.Locale
 
 private val IslandBlack = Color(0xFF050507)
@@ -98,22 +108,24 @@ private val IslandColorScheme = darkColorScheme(
 )
 
 /**
- * Root of the overlay UI. Sizes itself to its content (the WindowManager
- * window is WRAP_CONTENT) so touches outside the island pass through to the
- * app underneath.
+ * Root of the overlay UI. The WindowManager surface is fixed-size; only the
+ * island content changes size. Bounds are reported so the overlay can limit
+ * touch interception to the visible island rectangle.
  */
 @Composable
-fun DynamicIslandRoot(container: AppContainer) {
+fun DynamicIslandRoot(
+    container: AppContainer,
+    onIslandBoundsChanged: (Rect?) -> Unit = {}
+) {
     val state by container.islandState.collectAsState()
     val artwork by container.artwork.collectAsState()
-    val nowMs by container.nowElapsedMs.collectAsState()
     val settings by container.settings.state.collectAsState()
 
     IslandTicker(container = container, state = state)
 
     val primary = state.primary
     if (primary is IslandContent.Idle && primary.hideCompletely) {
-        // Nothing to draw: the overlay view collapses to 0x0 and receives no touches.
+        SideEffect { onIslandBoundsChanged(null) }
         return
     }
 
@@ -133,7 +145,7 @@ fun DynamicIslandRoot(container: AppContainer) {
 
     MaterialTheme(colorScheme = IslandColorScheme) {
         Box(
-            modifier = Modifier.padding(top = 6.dp),
+            modifier = Modifier.fillMaxSize().padding(top = 6.dp),
             contentAlignment = Alignment.TopCenter
         ) {
             Surface(
@@ -145,7 +157,17 @@ fun DynamicIslandRoot(container: AppContainer) {
                 modifier = Modifier
                     .widthIn(max = panelWidth)
                     .graphicsLayer { translationX = dragX.value }
-                    .animateContentSize(animationSpec = tween(durationMillis = 140))
+                    .onGloballyPositioned { coordinates ->
+                        val bounds = coordinates.boundsInRoot()
+                        onIslandBoundsChanged(
+                            Rect(
+                                bounds.left.roundToInt(),
+                                bounds.top.roundToInt(),
+                                bounds.right.roundToInt(),
+                                bounds.bottom.roundToInt()
+                            )
+                        )
+                    }
                     .pointerInput(canExpand) {
                         if (!canExpand) return@pointerInput
                         detectHorizontalDragGestures(
@@ -176,23 +198,21 @@ fun DynamicIslandRoot(container: AppContainer) {
                         expanded = !expanded
                     }
             ) {
-                if (expanded && canExpand) {
-                    ExpandedContent(
-                        container = container,
-                        state = state,
-                        artwork = artwork,
-                        nowMs = nowMs,
-                        settings = settings,
-                        width = panelWidth
-                    )
-                } else {
-                    CollapsedContent(
-                        container = container,
-                        state = state,
-                        artwork = artwork,
-                        nowMs = nowMs,
-                        settings = settings
-                    )
+                AnimatedContent(
+                    targetState = expanded && canExpand,
+                    transitionSpec = {
+                        fadeIn(tween(120, delayMillis = 20)) togetherWith fadeOut(tween(90)) using
+                            SizeTransform(clip = false) { _, _ ->
+                                spring(dampingRatio = 0.72f, stiffness = 420f)
+                            }
+                    },
+                    label = "island-expanded-content"
+                ) { isExpanded ->
+                    if (isExpanded) {
+                        ExpandedContent(container, state, artwork, settings, panelWidth)
+                    } else {
+                        CollapsedContent(container, state, artwork, settings)
+                    }
                 }
             }
         }
@@ -245,7 +265,6 @@ private fun CollapsedContent(
     container: AppContainer,
     state: IslandUiState,
     artwork: ImageBitmap?,
-    nowMs: Long,
     settings: IslandSettingsState
 ) {
     when (val primary = state.primary) {
@@ -254,9 +273,9 @@ private fun CollapsedContent(
                 .filterIsInstance<IslandContent.Notifications>()
                 .firstOrNull()
                 ?.headsUpAlert
-            CollapsedMedia(container, primary, artwork, nowMs, settings, headsUp)
+            CollapsedMedia(container, primary, artwork, settings, headsUp)
         }
-        is IslandContent.Timer -> CollapsedTimer(primary)
+        is IslandContent.Timer -> CollapsedTimer(container, primary)
         is IslandContent.Notifications -> CollapsedNotifications(container, primary)
         is IslandContent.Idle -> Box(Modifier.size(width = 32.dp, height = 20.dp))
     }
@@ -267,10 +286,11 @@ private fun CollapsedMedia(
     container: AppContainer,
     media: IslandContent.Media,
     artwork: ImageBitmap?,
-    nowMs: Long,
     settings: IslandSettingsState,
     headsUp: AppNotificationItem?
 ) {
+    val nowMs by container.nowElapsedMs.collectAsState()
+    val lyrics = liveLyrics(media, nowMs)
     Row(
         modifier = Modifier.height(40.dp).padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -282,7 +302,6 @@ private fun CollapsedMedia(
             barColor = AccentBlue,
             modifier = Modifier.width(18.dp)
         )
-        val lyrics = media.lyricsUiState
         when {
             headsUp != null -> HeadsUpInline(
                 container = container,
@@ -291,6 +310,7 @@ private fun CollapsedMedia(
             )
             lyrics is LyricsUiState.Active -> CollapsedLyricLine(
                 active = lyrics,
+                positionMs = PositionResolver.resolve(media.snapshot, nowMs),
                 wordSyncEnabled = settings.wordSyncEnabled,
                 fontSize = 12.sp,
                 modifier = Modifier.weight(1f, fill = false).widthIn(max = 172.dp)
@@ -313,7 +333,9 @@ private fun CollapsedMedia(
 }
 
 @Composable
-private fun CollapsedTimer(timer: IslandContent.Timer) {
+private fun CollapsedTimer(container: AppContainer, timer: IslandContent.Timer) {
+    val nowMs by container.nowElapsedMs.collectAsState()
+    val remaining = timerRemaining(timer, nowMs)
     Row(
         modifier = Modifier.height(40.dp).padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -321,7 +343,7 @@ private fun CollapsedTimer(timer: IslandContent.Timer) {
     ) {
         Text(text = "⏱", color = Color(0xFFFFB74D), fontSize = 13.sp)
         Text(
-            text = formatDuration(timer.remainingMs, alwaysShowHours = false),
+            text = formatDuration(remaining, alwaysShowHours = false),
             color = TextPrimary,
             fontSize = 14.sp,
             fontWeight = FontWeight.Bold,
@@ -346,7 +368,7 @@ private fun CollapsedNotifications(container: AppContainer, notifications: Islan
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            AppIcon(container.appIcon(alert.packageName), alert.appLabel, 22.dp)
+            AppIconFromContainer(container, alert.packageName, alert.appLabel, 22.dp)
             HeadsUpInline(
                 container = container,
                 item = alert,
@@ -361,7 +383,7 @@ private fun CollapsedNotifications(container: AppContainer, notifications: Islan
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         notifications.items.forEach { item ->
-            AppIcon(container.appIcon(item.packageName), item.appLabel, 22.dp)
+            AppIconFromContainer(container, item.packageName, item.appLabel, 22.dp)
         }
         if (notifications.overflowCount > 0) {
             Text(
@@ -386,7 +408,7 @@ private fun NotificationSourceOnlyRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(if (expanded) 10.dp else 8.dp)
     ) {
-        AppIcon(container.appIcon(item.packageName), item.appLabel, if (expanded) 26.dp else 22.dp)
+        AppIconFromContainer(container, item.packageName, item.appLabel, if (expanded) 26.dp else 22.dp)
         Text(
             text = item.appLabel,
             color = TextPrimary,
@@ -409,7 +431,7 @@ private fun HeadsUpInline(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        AppIcon(container.appIcon(item.packageName), item.appLabel, 18.dp)
+        AppIconFromContainer(container, item.packageName, item.appLabel, 18.dp)
         Column(modifier = Modifier.weight(1f, fill = false)) {
             Text(
                 text = item.appLabel,
@@ -437,7 +459,6 @@ private fun ExpandedContent(
     container: AppContainer,
     state: IslandUiState,
     artwork: ImageBitmap?,
-    nowMs: Long,
     settings: IslandSettingsState,
     width: Dp
 ) {
@@ -446,7 +467,7 @@ private fun ExpandedContent(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         when (val primary = state.primary) {
-            is IslandContent.Media -> ExpandedMedia(container, primary, artwork, nowMs, settings)
+            is IslandContent.Media -> ExpandedMedia(container, primary, artwork, settings)
             is IslandContent.Timer -> ExpandedTimer(container, primary)
             is IslandContent.Notifications -> ExpandedNotifications(container, primary)
             is IslandContent.Idle -> Unit
@@ -455,7 +476,7 @@ private fun ExpandedContent(
         if (secondary.isNotEmpty()) {
             HorizontalDivider(color = DividerColor, thickness = 1.dp)
             secondary.forEach { content ->
-                SecondaryRow(container, content, artwork, nowMs)
+                SecondaryRow(container, content, artwork)
             }
         }
         Text(
@@ -472,9 +493,9 @@ private fun ExpandedMedia(
     container: AppContainer,
     media: IslandContent.Media,
     artwork: ImageBitmap?,
-    nowMs: Long,
     settings: IslandSettingsState
 ) {
+    val nowMs by container.nowElapsedMs.collectAsState()
     val snapshot = media.snapshot
     val actions = media.actions
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -519,7 +540,7 @@ private fun ExpandedMedia(
             )
         }
 
-        val lyrics = media.lyricsUiState
+        val lyrics = liveLyrics(media, nowMs)
         if (lyrics is LyricsUiState.Active) {
             val position = PositionResolver.resolve(snapshot, nowMs)
             LyricsView(
@@ -593,6 +614,8 @@ private fun ExpandedMedia(
 
 @Composable
 private fun ExpandedTimer(container: AppContainer, timer: IslandContent.Timer) {
+    val nowMs by container.nowElapsedMs.collectAsState()
+    val remaining = timerRemaining(timer, nowMs)
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -611,7 +634,7 @@ private fun ExpandedTimer(container: AppContainer, timer: IslandContent.Timer) {
         ) {
             Text(text = "⏱", color = Color(0xFFFFB74D), fontSize = 20.sp)
             Text(
-                text = formatDuration(timer.remainingMs, alwaysShowHours = true),
+                text = formatDuration(remaining, alwaysShowHours = true),
                 color = TextPrimary,
                 fontSize = 34.sp,
                 fontWeight = FontWeight.Bold,
@@ -657,7 +680,7 @@ private fun ExpandedNotifications(container: AppContainer, notifications: Island
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                AppIcon(container.appIcon(item.packageName), item.appLabel, 26.dp)
+                AppIconFromContainer(container, item.packageName, item.appLabel, 26.dp)
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = item.appLabel,
@@ -700,54 +723,60 @@ private fun ExpandedNotifications(container: AppContainer, notifications: Island
 private fun SecondaryRow(
     container: AppContainer,
     content: IslandContent,
-    artwork: ImageBitmap?,
-    nowMs: Long
+    artwork: ImageBitmap?
 ) {
     when (content) {
-        is IslandContent.Media -> Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            ArtworkCircle(artwork, 20.dp)
-            Text(
-                text = listOf(
-                    content.snapshot.title.ifBlank { "再生中" },
-                    content.snapshot.artist
-                ).filter { it.isNotBlank() }.joinToString(" · "),
-                color = TextSecondary,
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Text(
-                text = formatTime(PositionResolver.resolve(content.snapshot, nowMs)),
-                color = TextMuted,
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace
-            )
+        is IslandContent.Media -> {
+            val nowMs by container.nowElapsedMs.collectAsState()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ArtworkCircle(artwork, 20.dp)
+                Text(
+                    text = listOf(
+                        content.snapshot.title.ifBlank { "再生中" },
+                        content.snapshot.artist
+                    ).filter { it.isNotBlank() }.joinToString(" · "),
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = formatTime(PositionResolver.resolve(content.snapshot, nowMs)),
+                    color = TextMuted,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
         }
-        is IslandContent.Timer -> Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Text(text = "⏱", color = Color(0xFFFFB74D), fontSize = 11.sp)
-            Text(
-                text = content.title,
-                color = TextSecondary,
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Text(
-                text = formatDuration(content.remainingMs, alwaysShowHours = false),
-                color = TextPrimary,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace
-            )
+        is IslandContent.Timer -> {
+            val nowMs by container.nowElapsedMs.collectAsState()
+            val remaining = timerRemaining(content, nowMs)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(text = "⏱", color = Color(0xFFFFB74D), fontSize = 11.sp)
+                Text(
+                    text = content.title,
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = formatDuration(remaining, alwaysShowHours = false),
+                    color = TextPrimary,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
         }
         is IslandContent.Notifications -> Row(
             modifier = Modifier.fillMaxWidth(),
@@ -768,6 +797,30 @@ private fun SecondaryRow(
         }
         is IslandContent.Idle -> Unit
     }
+}
+
+@Composable
+private fun liveLyrics(media: IslandContent.Media, nowMs: Long): LyricsUiState {
+    val cached = media.lyricsUiState as? LyricsUiState.Active ?: return LyricsUiState.Hidden
+    if (!media.snapshot.isPlaying) return LyricsUiState.Hidden
+    val timeline = media.timeline ?: return cached
+    val at = timeline.at(PositionResolver.resolve(media.snapshot, nowMs))
+    return remember(timeline, at.index) {
+        LyricsUiState.Active(
+            currentLine = at.current,
+            previousLine = at.previous,
+            nextLine = at.next,
+            remainingMs = 0L,
+            lineProgress = 0f,
+            isInterlude = at.isInterlude
+        )
+    }
+}
+
+private fun timerRemaining(timer: IslandContent.Timer, nowMs: Long): Long = when {
+    timer.isPaused -> timer.remainingMs.coerceAtLeast(0L)
+    timer.isCountUp -> (nowMs - timer.baseTimeMs).coerceAtLeast(0L)
+    else -> (timer.baseTimeMs - nowMs).coerceAtLeast(0L)
 }
 
 // ---- Shared small pieces ----
@@ -837,6 +890,18 @@ private fun PlaybackWaveform(
 
 private val BAR_MAX_HEIGHT = 16.dp
 private const val BAR_COUNT = 5
+
+@Composable
+private fun AppIconFromContainer(
+    container: AppContainer,
+    packageName: String,
+    label: String,
+    size: Dp
+) {
+    val revision by container.iconRevision.collectAsState()
+    val icon = remember(packageName, revision) { container.appIcon(packageName) }
+    AppIcon(icon, label, size)
+}
 
 @Composable
 private fun AppIcon(icon: ImageBitmap?, label: String, size: Dp) {

@@ -20,6 +20,7 @@ object TimerDetector {
         "stopwatch",
         "timer"
     )
+    private val timerMarkers = listOf("clock", "timer", "alarm", "stopwatch", "時計", "タイマー", "アラーム", "ストップウォッチ")
 
     fun detect(
         notifications: List<AppNotificationItem>,
@@ -27,7 +28,10 @@ object TimerDetector {
         nowElapsedMs: Long
     ): TimerInfo? {
         if (notifications.isEmpty()) return null
-        val candidates = notifications.filter { isTimerCandidate(it) }
+        val candidates = notifications.filter { item ->
+            val alarmOnly = !item.hasChronometer && item.category?.lowercase() == "alarm"
+            isTimerCandidate(item) && (!alarmOnly || effectiveWhen(item) > nowWallMs)
+        }
         if (candidates.isEmpty()) return null
 
         val selected = candidates.maxWithOrNull(
@@ -37,7 +41,7 @@ object TimerDetector {
 
         val countDown = selected.chronometerCountDown || selected.category?.lowercase() in setOf("alarm", "timer")
         val isCountUp = selected.hasChronometer && !countDown
-        val selectedWhen = if (selected.timestampMs > 0L) selected.timestampMs else selected.postedAtMs
+        val selectedWhen = effectiveWhen(selected)
         val deltaWall = selectedWhen - nowWallMs
         // Convert the wall-clock target into the monotonic timebase used by the UI.
         val targetElapsed = nowElapsedMs + deltaWall
@@ -60,11 +64,22 @@ object TimerDetector {
         )
     }
 
+    private fun effectiveWhen(item: AppNotificationItem): Long =
+        if (item.timestampMs > 0L) item.timestampMs else item.postedAtMs
+
     fun isTimerCandidate(item: AppNotificationItem): Boolean {
         if (item.isMediaStyle) return false
-        if (item.hasChronometer) return true
-        val category = item.category?.lowercase() ?: return false
-        return category in timerCategories
+        val category = item.category?.lowercase().orEmpty()
+        val source = "${item.packageName} ${item.appLabel}".lowercase()
+        val message = buildString {
+            append(item.title).append(' ').append(item.text).append(' ')
+            item.actions.forEach { append(it.title).append(' ') }
+        }.lowercase()
+        val clockSource = timerMarkers.any(source::contains)
+        val timerContent = timerMarkers.any(message::contains)
+        // Chronometers are used by many unrelated notifications; require an
+        // identifiable clock/timer source or explicit timer wording as well.
+        return (item.hasChronometer || category in timerCategories) && (clockSource || timerContent)
     }
 
     private fun score(item: AppNotificationItem): Int {

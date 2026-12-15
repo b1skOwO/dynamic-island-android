@@ -2,6 +2,7 @@ package jp.co.kosku.dynamicisland.domain
 
 import jp.co.kosku.dynamicisland.domain.model.AppNotificationItem
 import jp.co.kosku.dynamicisland.domain.model.IslandContent
+import jp.co.kosku.dynamicisland.domain.model.TimerInfo
 import jp.co.kosku.dynamicisland.lyrics.model.MediaSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -32,10 +33,12 @@ class StateCoordinatorTest {
 
     private fun input(
         media: MediaSnapshot? = null,
+        timer: TimerInfo? = null,
         headsUp: AppNotificationItem? = null,
         notifications: List<AppNotificationItem> = emptyList()
     ) = IslandInput(
         media = media,
+        timer = timer,
         notifications = notifications,
         headsUp = headsUp,
         nowElapsedMs = 1_000L
@@ -67,6 +70,27 @@ class StateCoordinatorTest {
         val state = StateCoordinator.resolve(input(media = media(isPlaying = true)))
 
         assertTrue(state.primary is IslandContent.Media)
+    }
+
+    @Test
+    fun pausedMediaIsRetainedButRanksBelowAnActiveTimer() {
+        val paused = media(isPlaying = false)
+        val withoutTimer = StateCoordinator.resolve(input(media = paused))
+        assertTrue(withoutTimer.primary is IslandContent.Media)
+
+        val timer = TimerInfo(
+            key = "timer",
+            title = "Timer",
+            targetAtElapsedMs = 31_000L,
+            remainingMsAtDetection = 30_000L,
+            isPaused = false,
+            isCountUp = false,
+            actions = emptyList()
+        )
+        val withTimer = StateCoordinator.resolve(input(media = paused, timer = timer))
+
+        assertTrue(withTimer.primary is IslandContent.Timer)
+        assertTrue(withTimer.secondary.any { it is IslandContent.Media && it.snapshot == paused })
     }
 
     @Test

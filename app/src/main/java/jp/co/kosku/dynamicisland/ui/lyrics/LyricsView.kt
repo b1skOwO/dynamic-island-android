@@ -66,6 +66,7 @@ fun LyricsView(
     val currentLine = active.currentLine?.takeIf { !active.isInterlude && it.text.isNotBlank() }
     val previousText = if (visible >= 3) active.previousLine?.text?.takeIf { it.isNotBlank() }.orEmpty() else ""
     val nextText = if (visible >= 2) active.nextLine?.text?.takeIf { it.isNotBlank() }.orEmpty() else ""
+    val lineProgress = lineProgressAt(active, positionMs)
 
     val dimStyle = remember(fontSize) {
         TextStyle(
@@ -87,7 +88,7 @@ fun LyricsView(
         CurrentLineCrossfade(
             line = currentLine,
             positionMs = positionMs,
-            progress = active.lineProgress,
+            progress = lineProgress,
             wordSyncEnabled = wordSyncEnabled,
             fontSize = fontSize,
             textAlign = textAlign,
@@ -105,6 +106,13 @@ fun LyricsView(
     }
 }
 
+private fun lineProgressAt(active: LyricsUiState.Active, positionMs: Long): Float {
+    val line = active.currentLine ?: return 0f
+    if (active.isInterlude) return 0f
+    val duration = (line.endMs - line.startMs).coerceAtLeast(1L)
+    return ((positionMs - line.startMs).toFloat() / duration).coerceIn(0f, 1f)
+}
+
 /**
  * Single-line compact lyric for the collapsed island. Falls back to "♪" before
  * the first line and during interludes.
@@ -112,12 +120,14 @@ fun LyricsView(
 @Composable
 fun CollapsedLyricLine(
     active: LyricsUiState.Active,
+    positionMs: Long,
     wordSyncEnabled: Boolean,
     modifier: Modifier = Modifier,
     fontSize: TextUnit = 12.sp,
     interludeSymbol: String = "♪"
 ) {
     val line = active.currentLine?.takeIf { !active.isInterlude && it.text.isNotBlank() }
+    val lineProgress = lineProgressAt(active, positionMs)
     val target = remember(line) { LyricTarget.of(line) }
     AnimatedContent(
         targetState = target,
@@ -148,8 +158,8 @@ fun CollapsedLyricLine(
             LyricTextLine(
                 text = state.line.text,
                 words = state.line.words,
-                positionMs = 0L,
-                progress = active.lineProgress,
+                positionMs = positionMs,
+                progress = lineProgress,
                 wordSyncEnabled = wordSyncEnabled,
                 style = TextStyle(
                     color = Color(0xFFE9EDF7),

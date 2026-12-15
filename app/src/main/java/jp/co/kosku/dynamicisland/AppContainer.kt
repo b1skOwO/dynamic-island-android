@@ -24,6 +24,7 @@ import jp.co.kosku.dynamicisland.lyrics.lookup.LyricsLookupService
 import jp.co.kosku.dynamicisland.lyrics.model.LookupState
 import jp.co.kosku.dynamicisland.lyrics.model.Lyrics
 import jp.co.kosku.dynamicisland.lyrics.model.MediaSnapshot
+import jp.co.kosku.dynamicisland.lyrics.model.identityKey
 import jp.co.kosku.dynamicisland.lyrics.provider.LrcLibProvider
 import jp.co.kosku.dynamicisland.lyrics.sync.LyricsTimeline
 import jp.co.kosku.dynamicisland.lyrics.sync.PlaybackGate
@@ -41,6 +42,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
+import java.util.LinkedHashMap
 
 /**
  * Process-wide wiring shared by the notification listener, the overlay service
@@ -100,18 +102,19 @@ class AppContainer(context: Context) {
         scope.launch {
             media.collect { lyrics.update(it) }
         }
+        scope.launch {
+            settings.state.collect { rateLimiter.setEnabled(it.rateLimitEnabled) }
+        }
 
-        val mediaAt = combine(media, nowElapsedMs) { snapshot, now -> snapshot to now }
         val mediaBundle = combine(
-            mediaAt,
+            media,
             lyrics.state,
             gateOpen,
             mediaActions,
             artwork
-        ) { (snapshot, now), lyricState, gate, actions, art ->
+        ) { snapshot, lyricState, gate, actions, art ->
             MediaBundle(
                 snapshot = snapshot,
-                now = now,
                 lyricState = lyricState,
                 gateOpen = gate,
                 actions = actions,
@@ -128,7 +131,7 @@ class AppContainer(context: Context) {
         ) { bundle, timerInfo, notificationItems, alert, settingsState ->
             val snapshot = bundle.snapshot
             val lyricsForTrack = when (val state = bundle.lyricState) {
-                is LookupState.Found -> state.lyrics
+                is LookupState.Found -> state.lyrics.takeIf { state.identity == snapshot?.track?.identityKey }
                 else -> null
             }
             val timeline = if (settingsState.lyricsEnabled) timelineFor(lyricsForTrack) else null
@@ -142,7 +145,7 @@ class AppContainer(context: Context) {
                 notifications = notificationItems,
                 headsUp = alert,
                 hideWhenIdle = settingsState.hideWhenIdle,
-                nowElapsedMs = bundle.now,
+                nowElapsedMs = clock.nowMs(),
                 hasArtwork = bundle.hasArtwork
             )
             StateCoordinator.resolve(input)
@@ -170,6 +173,7 @@ class AppContainer(context: Context) {
             gateOpen.value = false
             playbackGate.reset()
         }
+        tick()
     }
 
     fun onArtwork(bitmap: ImageBitmap?) {
@@ -200,6 +204,13 @@ class AppContainer(context: Context) {
         headsUpJob = scope.launch {
             delay(settings.state.value.headsUpDurationMs)
             if (headsUp.value?.key == item.key) headsUp.value = null
+        }
+    }
+
+    fun updateHeadsUpAppLabel(packageName: String, appLabel: String) {
+        val current = headsUp.value ?: return
+        if (current.packageName == packageName && current.appLabel != appLabel) {
+            headsUp.value = current.copy(appLabel = appLabel)
         }
     }
 
@@ -317,34 +328,61 @@ class AppContainer(context: Context) {
             if (gateOpen.value) gateOpen.value = false
             return
         }
-        // Feed the gate the interpolated position: OS snapshots are point samples,
-        // so the raw value would look frozen between callbacks.
-        val resolved = PositionResolver.resolve(snapshot, now)
         val open = playbackGate.update(
             identity = snapshot.track.key,
-            positionMs = resolved,
+            // The gate must observe new OS samples, not our smooth interpolation;
+            // otherwise a stale sample appears to advance forever.
+            positionMs = snapshot.positionMs,
+            sampledAtMs = snapshot.sampledAtMs,
             nowMs = now,
             isPlaying = snapshot.isPlaying
         )
         if (open != gateOpen.value) gateOpen.value = open
     }
 
-    fun appIcon(packageName: String): ImageBitmap? = iconCache[packageName] ?: run {
-        val bitmap = try {
-            val drawable = appContext.packageManager.getApplicationIcon(packageName)
-            drawable.toBitmap(64, 64).asImageBitmap()
-        } catch (e: PackageManager.NameNotFoundException) {
-            Log.d(TAG, "No icon for $packageName")
-            null
-        } catch (e: Exception) {
-            Log.w(TAG, "Unable to load icon for $packageName", e)
-            null
+    /** Returns a cached icon immediately and schedules PackageManager work off the main thread. */
+    fun appIcon(packageName: String): ImageBitmap? {
+        if (packageName.isBlank()) return null
+        synchronized(iconCache) { iconCache[packageName] }?.let { return it }
+        if (isMissingIcon(packageName) || !pendingIcons.add(packageName)) return null
+        scope.launch(Dispatchers.IO) {
+            val bitmap = try {
+                appContext.packageManager.getApplicationIcon(packageName)
+                    .toBitmap(64, 64)
+                    .asImageBitmap()
+            } catch (e: PackageManager.NameNotFoundException) {
+                Log.d(TAG, "No icon for $packageName")
+                null
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to load icon for $packageName", e)
+                null
+            } finally {
+                pendingIcons.remove(packageName)
+            }
+            if (bitmap == null) {
+                synchronized(missingIcons) { missingIcons[packageName] = Unit }
+            } else {
+                synchronized(missingIcons) { missingIcons.remove(packageName) }
+                synchronized(iconCache) { iconCache[packageName] = bitmap }
+                iconRevision.value = iconRevision.value + 1
+            }
         }
-        bitmap?.let { iconCache[packageName] = it }
-        bitmap
+        return null
     }
 
-    private val iconCache = HashMap<String, ImageBitmap>()
+    private fun isMissingIcon(packageName: String): Boolean =
+        synchronized(missingIcons) { packageName in missingIcons }
+
+    val iconRevision = MutableStateFlow(0)
+    private val iconCache = object : LinkedHashMap<String, ImageBitmap>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ImageBitmap>?): Boolean =
+            size > MAX_CACHED_APP_ICONS
+    }
+    private val pendingIcons = ConcurrentHashMap.newKeySet<String>()
+    private val missingIcons = object : LinkedHashMap<String, Unit>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Unit>?): Boolean =
+            size > MAX_CACHED_APP_ICONS
+    }
 
     fun shutdown() {
         headsUpJob?.cancel()
@@ -355,7 +393,6 @@ class AppContainer(context: Context) {
 
     private data class MediaBundle(
         val snapshot: MediaSnapshot?,
-        val now: Long,
         val lyricState: LookupState,
         val gateOpen: Boolean,
         val actions: MediaActions,
@@ -364,5 +401,6 @@ class AppContainer(context: Context) {
 
     companion object {
         private const val TAG = "AppContainer"
+        private const val MAX_CACHED_APP_ICONS = 128
     }
 }
