@@ -8,6 +8,7 @@ import jp.co.kosku.dynamicisland.lyrics.lookup.LyricsLookupService
 import jp.co.kosku.dynamicisland.lyrics.model.FetchResult
 import jp.co.kosku.dynamicisland.lyrics.model.Lyrics
 import jp.co.kosku.dynamicisland.lyrics.model.LookupState
+import jp.co.kosku.dynamicisland.lyrics.model.SyncedLine
 import jp.co.kosku.dynamicisland.lyrics.model.identityKey
 import jp.co.kosku.dynamicisland.lyrics.provider.LyricsProvider
 import kotlinx.coroutines.delay
@@ -487,6 +488,32 @@ class LyricsLookupTest {
         assertEquals(2, outcome.results.size)
         assertNotNull(outcome.best)
         assertTrue(testScheduler.currentTime < 1_000)
+    }
+
+    @Test
+    fun providerMarkupIsCleanedBeforePublishingTheResult() = runTest {
+        val provider = FakeProvider("p") {
+            FetchResult.Found(
+                providerId = "p",
+                lyrics = Lyrics(
+                    syncedLines = listOf(
+                        SyncedLine(
+                            startMs = 0L,
+                            endMs = 2_000L,
+                            text = "<i>Hello</i>,world &amp; friends"
+                        )
+                    )
+                )
+            )
+        }
+        val lookup = service(this, listOf(provider))
+
+        lookup.update(snapshot(title = "Markup cleanup"))
+        advanceUntilIdle()
+
+        val found = lookup.state.value as LookupState.Found
+        assertEquals("Hello, world & friends", found.lyrics.syncedLines.single().text)
+        lookup.close()
     }
 
     @Test

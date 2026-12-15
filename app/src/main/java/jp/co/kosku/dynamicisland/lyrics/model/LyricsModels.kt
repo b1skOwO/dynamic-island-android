@@ -20,7 +20,9 @@ data class SyncedLine(
 data class Lyrics(
     val syncedLines: List<SyncedLine> = emptyList(),
     val plainText: String? = null,
-    val offsetMs: Long = 0L
+    val offsetMs: Long = 0L,
+    /** Duration reported by the lyrics itself (LRC [length:] / TTML body dur), when present. */
+    val trackDurationMs: Long = 0L
 ) {
     val hasWordSync: Boolean get() = syncedLines.any { it.words.isNotEmpty() }
     val isSynced: Boolean get() = syncedLines.isNotEmpty()

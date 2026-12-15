@@ -84,17 +84,17 @@ class LyricsProviderTest {
 
         val result = LrcLibProvider(httpClient = fake, interRequestDelayMs = 0L).fetch(track(album = ""))
 
-        assertTrue("artist mismatch is a score penalty, not a hard rejection", result is FetchResult.Found)
+        assertTrue("artist mismatch remains eligible when no matching artist exists", result is FetchResult.Found)
         assertEquals("Found by title", (result as FetchResult.Found).lyrics.syncedLines.first().text)
     }
 
     @Test
-    fun exactArtistCandidateOutranksSameTitleCandidateWithDifferentArtist() = runBlocking {
+    fun matchingArtistOutranksWrongArtistEvenWithWorseDuration() = runBlocking {
         val fake = FakeLyricsHttpClient()
         val searchBody = """
             [
               {"trackName":"Song","artistName":"Different Singer","duration":180,"syncedLyrics":"[00:00.00]Wrong artist"},
-              {"trackName":"Song","artistName":"Artist","duration":180,"syncedLyrics":"[00:00.00]Correct artist"}
+              {"trackName":"Song","artistName":"Artist","duration":181,"syncedLyrics":"[00:00.00]Correct artist"}
             ]
         """.trimIndent()
         fake.reserve("exact lookup miss", HttpResponse(404, "")) { it.contains("/api/get") }

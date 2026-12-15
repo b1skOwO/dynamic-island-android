@@ -23,6 +23,7 @@ class LyricsParserTest {
         val source = """
             [ti:Test]
             [offset:500]
+            [length:03:45]
             [00:10.00][00:30.50]Hello world
             [00:20.00]<00:20.00>Hello <00:20.50>world
         """.trimIndent()
@@ -46,6 +47,36 @@ class LyricsParserTest {
         assertEquals("world", wordLine.words[1].text)
         assertEquals(20_000L, wordLine.words[1].startMs)
         assertEquals(500L, lyrics.offsetMs)
+        assertEquals(225_000L, lyrics.trackDurationMs)
+    }
+
+    @Test
+    fun lrc_offsetTagAppliesToEarlierLinesToo() {
+        val source = """
+            [00:10.00]First
+            [00:20.00]<00:20.00>Second <00:20.50>line
+            [offset:500]
+        """.trimIndent()
+
+        val lyrics = success(LrcParser.parse(source))
+
+        assertEquals(9_500L, lyrics.syncedLines[0].startMs)
+        assertEquals(19_500L, lyrics.syncedLines[1].startMs)
+        assertEquals(19_500L, lyrics.syncedLines[1].words[0].startMs)
+        assertEquals(20_000L, lyrics.syncedLines[1].words[1].startMs)
+    }
+
+    @Test
+    fun lrc_multipleStampsKeepWordTimingForEachOccurrence() {
+        val source = "[00:10.00][00:30.00]<00:10.00>Hello <00:10.50>world"
+
+        val lyrics = success(LrcParser.parse(source))
+
+        assertEquals(2, lyrics.syncedLines.size)
+        assertEquals(10_000L, lyrics.syncedLines[0].startMs)
+        assertEquals(listOf(10_000L, 10_500L), lyrics.syncedLines[0].words.map { it.startMs })
+        assertEquals(30_000L, lyrics.syncedLines[1].startMs)
+        assertEquals(listOf(30_000L, 30_500L), lyrics.syncedLines[1].words.map { it.startMs })
     }
 
     @Test
@@ -130,6 +161,36 @@ class LyricsParserTest {
         assertTrue(lyrics.syncedLines[1].isBackground)
         assertEquals(12_500L, lyrics.syncedLines[2].startMs)
         assertEquals(15_000L, lyrics.syncedLines[2].endMs)
+    }
+
+    @Test
+    fun ttml_skipsInlineBackgroundAndTranslationAndSupportsDurAndBr() {
+        val xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+              <body dur="3.5"><div>
+                <p begin="1.0" dur="2.5">
+                  <span begin="1.0" dur="0.5">Hello</span>
+                  <span ttm:role="x-bg"><span begin="1.2" end="1.6">echo</span></span>
+                  <span begin="1.5" end="2.0">world</span>
+                  <span ttm:role="x-translation">こんにちは</span>
+                  <br/>
+                  <span begin="2.0" end="2.5">again</span>
+                </p>
+              </div></body>
+            </tt>
+        """.trimIndent()
+
+        val lyrics = success(TtmlParser.parse(xml))
+
+        val line = lyrics.syncedLines.single()
+        assertEquals(1_000L, line.startMs)
+        assertEquals(3_500L, line.endMs)
+        assertEquals("Hello world again", line.text)
+        assertEquals(listOf("Hello", "world", "again"), line.words.map { it.text })
+        assertEquals(listOf(1_000L, 1_500L, 2_000L), line.words.map { it.startMs })
+        assertEquals(1_500L, line.words[0].endMs)
+        assertEquals(3_500L, lyrics.trackDurationMs)
     }
 
     @Test

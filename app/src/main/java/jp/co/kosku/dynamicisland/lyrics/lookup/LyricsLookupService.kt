@@ -11,6 +11,7 @@ import jp.co.kosku.dynamicisland.lyrics.model.LyricsTrack
 import jp.co.kosku.dynamicisland.lyrics.model.MediaSnapshot
 import jp.co.kosku.dynamicisland.lyrics.model.identityKey
 import jp.co.kosku.dynamicisland.lyrics.provider.LyricsProvider
+import jp.co.kosku.dynamicisland.lyrics.text.LyricsTextCleaner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -247,8 +248,15 @@ class LyricsLookupService(
     private suspend fun fetchWithTimeout(provider: LyricsProvider, track: LyricsTrack): FetchResult {
         fetchCount += 1
         return try {
-            withTimeoutOrNull(providerTimeoutMs) { provider.fetch(track) }
+            val result = withTimeoutOrNull(providerTimeoutMs) { provider.fetch(track) }
                 ?: FetchResult.Failed(provider.id, "Timeout")
+            // Clean before the provider results race and are cached, so ranking and
+            // all later cache hits see the same display text.
+            if (result is FetchResult.Found) {
+                result.copy(lyrics = LyricsTextCleaner.clean(result.lyrics))
+            } else {
+                result
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {

@@ -26,8 +26,10 @@ import jp.co.kosku.dynamicisland.lyrics.model.Lyrics
 import jp.co.kosku.dynamicisland.lyrics.model.MediaSnapshot
 import jp.co.kosku.dynamicisland.lyrics.model.identityKey
 import jp.co.kosku.dynamicisland.lyrics.provider.LrcLibProvider
+import jp.co.kosku.dynamicisland.lyrics.provider.LyricsPlusProvider
 import jp.co.kosku.dynamicisland.lyrics.provider.NetEaseProvider
 import jp.co.kosku.dynamicisland.lyrics.provider.PetitLyricsProvider
+import jp.co.kosku.dynamicisland.lyrics.provider.UnisonProvider
 import jp.co.kosku.dynamicisland.lyrics.provider.UrlConnectionHttpClient
 import jp.co.kosku.dynamicisland.lyrics.sync.LyricsDisplayReason
 import jp.co.kosku.dynamicisland.lyrics.sync.LyricsTimeline
@@ -90,8 +92,10 @@ class AppContainer(context: Context) {
         clock = clock,
         providers = listOf(
             PetitLyricsProvider(lyricsHttpClient, priority = providerPriority("petitlyrics", 0)),
-            LrcLibProvider(httpClient = lyricsHttpClient, priority = providerPriority("lrclib", 1)),
-            NetEaseProvider(httpClient = lyricsHttpClient, priority = providerPriority("netease", 2))
+            LyricsPlusProvider(httpClient = lyricsHttpClient, priority = providerPriority("lyricsplus", 1)),
+            UnisonProvider(httpClient = lyricsHttpClient, priority = providerPriority("unison", 2)),
+            LrcLibProvider(httpClient = lyricsHttpClient, priority = providerPriority("lrclib", 3)),
+            NetEaseProvider(httpClient = lyricsHttpClient, priority = providerPriority("netease", 4))
         ),
         cache = cache,
         rateLimiter = rateLimiter,

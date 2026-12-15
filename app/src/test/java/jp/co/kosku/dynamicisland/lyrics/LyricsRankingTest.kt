@@ -79,6 +79,99 @@ class LyricsRankingTest {
         assertTrue("larger duration delta should reduce score", fiveScore < oneScore)
     }
 
+    private fun candidateWithTexts(
+        id: String,
+        priority: Int = 0,
+        durationMs: Long? = 200_000L,
+        entries: List<Pair<Long, String>>,
+        wordSync: Boolean = false
+    ): LyricsCandidate = LyricsCandidate(
+        providerId = id,
+        priority = priority,
+        lyrics = Lyrics(
+            syncedLines = entries.mapIndexed { index, (start, text) ->
+                SyncedLine(
+                    startMs = start,
+                    endMs = entries.getOrNull(index + 1)?.first ?: (start + 3_000L),
+                    text = text,
+                    words = if (wordSync) listOf(WordSegment(start, start + 500, text)) else emptyList()
+                )
+            }
+        ),
+        durationMs = durationMs
+    )
+
+    @Test
+    fun repeatedChorusLinesDoNotCauseIncorrectRejection() {
+        val track = track(durationMs = 200_000L)
+        val sung = listOf(
+            "v1", "v2", "v3", "v4",
+            "chorus1", "chorus2", "chorus3", "chorus4",
+            "v5", "v6", "v7", "v8",
+            "chorus1", "chorus2", "chorus3", "chorus4"
+        )
+        val entries = sung.mapIndexed { index, text -> index * 4_000L to text }
+        val a = candidateWithTexts("a", priority = 0, entries = entries, wordSync = true)
+        val b = candidateWithTexts("b", priority = 1, entries = entries)
+
+        val ranked = LyricsRanker.rank(track, listOf(a, b))
+
+        assertEquals(2, ranked.size)
+        assertEquals("a", LyricsRanker.selectBest(track, listOf(a, b))?.providerId)
+        assertEquals(16, ranked.first().alignedLines)
+    }
+
+    @Test
+    fun onlyTwoSharedLinesAreNotEnoughToRejectCandidates() {
+        val track = track(durationMs = 200_000L)
+        val a = candidateWithTexts(
+            id = "a",
+            entries = listOf(10_000L to "shared one", 20_000L to "shared two", 30_000L to "a only")
+        )
+        val b = candidateWithTexts(
+            id = "b",
+            entries = listOf(100_000L to "shared one", 110_000L to "shared two", 120_000L to "b only")
+        )
+
+        val ranked = LyricsRanker.rank(track, listOf(a, b))
+
+        assertEquals(2, ranked.size)
+    }
+
+    @Test
+    fun verifiedDurationIsPreferredWhenScoreWouldOtherwiseFavorUnknownLength() {
+        val track = track(durationMs = 200_000L)
+        val unverified = LyricsCandidate(
+            providerId = "unverified",
+            priority = 0,
+            lyrics = lines(10_000L, 20_000L, 30_000L),
+            durationMs = null
+        )
+        val verified = LyricsCandidate(
+            providerId = "verified",
+            priority = 1,
+            lyrics = lines(10_000L, 20_000L, 30_000L),
+            durationMs = 200_300L
+        )
+
+        val best = LyricsRanker.selectBest(track, listOf(unverified, verified))
+
+        assertEquals("verified", best?.providerId)
+        assertTrue(LyricsRanker.rank(track, listOf(verified)).single().isVerified)
+    }
+
+    @Test
+    fun providerPriorityBreaksExactScoreTies() {
+        val track = track(durationMs = 200_000L)
+        val later = candidateWithTexts("later", priority = 2, entries = listOf(10_000L to "same", 20_000L to "line", 30_000L to "here"))
+        val earlier = candidateWithTexts("earlier", priority = 0, entries = listOf(10_000L to "same", 20_000L to "line", 30_000L to "here"))
+
+        val ranked = LyricsRanker.rank(track, listOf(later, earlier))
+
+        assertEquals("earlier", ranked.first().candidate.providerId)
+        assertEquals(ranked[0].score, ranked[1].score, 0.0001)
+    }
+
     @Test
     fun syncedLyricsBeatAPlainCandidateWithBetterDurationAndPriority() {
         val track = track(durationMs = 200_000L)

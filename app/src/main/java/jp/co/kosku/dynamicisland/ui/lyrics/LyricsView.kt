@@ -11,18 +11,21 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
@@ -35,12 +38,19 @@ import androidx.compose.ui.unit.sp
 import jp.co.kosku.dynamicisland.lyrics.model.LyricsUiState
 import jp.co.kosku.dynamicisland.lyrics.model.SyncedLine
 import jp.co.kosku.dynamicisland.lyrics.model.WordSegment
+import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.roundToInt
 
 private const val WORD_LEAD_MS = 140L
 private const val WORD_RAMP_MS = 220f
-private const val WORD_STAGGER_MS = 35L
 private const val DIM_ALPHA = 0.34f
+private const val SEGMENT_ENTRY_MS = 460f
+private const val SEGMENT_DELAY_CAP_MS = 30f
+private const val SEGMENT_TOTAL_DELAY_MS = 260f
+private const val MARQUEE_END_PAUSE_MS = 400L
+private const val MARQUEE_MIN_TRAVEL_MS = 500L
+private val LINE_RISE = 10.dp
 
 private val DimLineColor = Color(0xFF7C8291)
 private val InterludeColor = Color(0xFF8AB4FF)
@@ -66,7 +76,6 @@ fun LyricsView(
     val currentLine = active.currentLine?.takeIf { !active.isInterlude && it.text.isNotBlank() }
     val previousText = if (visible >= 3) active.previousLine?.text?.takeIf { it.isNotBlank() }.orEmpty() else ""
     val nextText = if (visible >= 2) active.nextLine?.text?.takeIf { it.isNotBlank() }.orEmpty() else ""
-    val lineProgress = lineProgressAt(active, positionMs)
 
     val dimStyle = remember(fontSize) {
         TextStyle(
@@ -88,7 +97,6 @@ fun LyricsView(
         CurrentLineCrossfade(
             line = currentLine,
             positionMs = positionMs,
-            progress = lineProgress,
             wordSyncEnabled = wordSyncEnabled,
             fontSize = fontSize,
             textAlign = textAlign,
@@ -106,11 +114,23 @@ fun LyricsView(
     }
 }
 
-private fun lineProgressAt(active: LyricsUiState.Active, positionMs: Long): Float {
-    val line = active.currentLine ?: return 0f
-    if (active.isInterlude) return 0f
-    val duration = (line.endMs - line.startMs).coerceAtLeast(1L)
-    return ((positionMs - line.startMs).toFloat() / duration).coerceIn(0f, 1f)
+private fun marqueeProgress(line: SyncedLine?, positionMs: Long): Float {
+    if (line == null) return 0f
+    val span = (line.endMs - line.startMs).coerceAtLeast(1L)
+    val travelBudget = (span - MARQUEE_END_PAUSE_MS).coerceAtLeast(MARQUEE_MIN_TRAVEL_MS)
+    val elapsed = (positionMs - line.startMs).coerceAtLeast(0L)
+    val linear = (elapsed.toFloat() / travelBudget.toFloat()).coerceIn(0f, 1f)
+    return easeInOutSine(linear)
+}
+
+private fun easeInOutSine(value: Float): Float {
+    val clamped = value.coerceIn(0f, 1f)
+    return ((1.0 - cos(PI * clamped)) / 2.0).toFloat()
+}
+
+private fun easeOutQuart(value: Float): Float {
+    val inverse = 1f - value.coerceIn(0f, 1f)
+    return 1f - inverse * inverse * inverse * inverse
 }
 
 /**
@@ -127,7 +147,6 @@ fun CollapsedLyricLine(
     interludeSymbol: String = "♪"
 ) {
     val line = active.currentLine?.takeIf { !active.isInterlude && it.text.isNotBlank() }
-    val lineProgress = lineProgressAt(active, positionMs)
     val target = remember(line) { LyricTarget.of(line) }
     AnimatedContent(
         targetState = target,
@@ -143,6 +162,7 @@ fun CollapsedLyricLine(
                 text = interludeSymbol,
                 words = emptyList(),
                 positionMs = 0L,
+                lineStartMs = null,
                 progress = 0f,
                 wordSyncEnabled = false,
                 style = TextStyle(
@@ -159,7 +179,8 @@ fun CollapsedLyricLine(
                 text = state.line.text,
                 words = state.line.words,
                 positionMs = positionMs,
-                progress = lineProgress,
+                lineStartMs = state.line.startMs,
+                progress = marqueeProgress(state.line, positionMs),
                 wordSyncEnabled = wordSyncEnabled,
                 style = TextStyle(
                     color = Color(0xFFE9EDF7),
@@ -186,7 +207,6 @@ private data class LyricTarget(val key: Long, val line: SyncedLine?) {
 private fun CurrentLineCrossfade(
     line: SyncedLine?,
     positionMs: Long,
-    progress: Float,
     wordSyncEnabled: Boolean,
     fontSize: TextUnit,
     textAlign: TextAlign,
@@ -209,6 +229,7 @@ private fun CurrentLineCrossfade(
                 text = interludeSymbol,
                 words = emptyList(),
                 positionMs = 0L,
+                lineStartMs = null,
                 progress = 0f,
                 wordSyncEnabled = false,
                 style = TextStyle(
@@ -225,7 +246,8 @@ private fun CurrentLineCrossfade(
                 text = state.line.text,
                 words = state.line.words,
                 positionMs = positionMs,
-                progress = progress,
+                lineStartMs = state.line.startMs,
+                progress = marqueeProgress(state.line, positionMs),
                 wordSyncEnabled = wordSyncEnabled,
                 style = TextStyle(
                     color = Color.White,
@@ -243,17 +265,17 @@ private fun CurrentLineCrossfade(
 
 /**
  * Renders one lyric line with:
- *  - word/segment stagger: segments ramp from dim to full color at their
- *    timestamp (plus a tiny per-segment offset), using character spans so the
- *    original spacing and word wrapping stay intact;
- *  - marquee: when the full line is wider than [modifier]'s bounds, the line is
- *    translated left by `overflow * progress`, finishing exactly at line end.
+ *  - a staggered rise/fade on line entry, split into Latin words and CJK
+ *    characters (so lines without word timing still animate like the Vector HUD);
+ *  - karaoke alpha per timed word when word timing is available;
+ *  - a marquee that eases to the end shortly before the line's time is up.
  */
 @Composable
 private fun LyricTextLine(
     text: String,
     words: List<WordSegment>,
     positionMs: Long,
+    lineStartMs: Long?,
     progress: Float,
     wordSyncEnabled: Boolean,
     style: TextStyle,
@@ -261,7 +283,8 @@ private fun LyricTextLine(
     textAlign: TextAlign,
     modifier: Modifier = Modifier
 ) {
-    val display = remember(text, words) { LyricDisplay.build(text, words) }
+    val display = remember(text, words) { LyricLineMapper.build(text, words) }
+    val pieces = remember(display) { display.pieces() }
     val measurer = rememberTextMeasurer()
     val fullWidthPx = remember(display.text, style, measurer) {
         if (display.text.isEmpty()) 0 else {
@@ -274,7 +297,15 @@ private fun LyricTextLine(
             ).size.width
         }
     }
-    val animateWords = wordSyncEnabled && display.segments != null
+    val animateWords = wordSyncEnabled && display.spans != null
+    val baseColor = style.color.takeIf { it != Color.Unspecified } ?: Color.White
+    val risePx = with(LocalDensity.current) { LINE_RISE.toPx() }
+    val segmentDelayMs = if (pieces.size < 2) {
+        0f
+    } else {
+        minOf(SEGMENT_DELAY_CAP_MS, SEGMENT_TOTAL_DELAY_MS / (pieces.size - 1))
+    }
+    val lineElapsedMs = lineStartMs?.let { (positionMs - it).coerceAtLeast(0L).toFloat() }
 
     BoxWithConstraints(modifier = modifier.clipToBounds()) {
         val availablePx = constraints.maxWidth
@@ -289,31 +320,54 @@ private fun LyricTextLine(
         } else {
             0
         }
-        val resolvedTextAlign = if (fits) TextAlign.Center else textAlign
-        val contentModifier = if (fits) Modifier.fillMaxWidth() else Modifier
         Box(modifier = Modifier.offset { IntOffset(offsetX, 0) }) {
-            if (animateWords) {
-                val baseColor = style.color.takeIf { it != Color.Unspecified } ?: Color.White
-                val annotated = buildAnnotatedDisplay(display, positionMs, baseColor)
-                Text(
-                    text = annotated,
-                    style = style,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Visible,
-                    textAlign = resolvedTextAlign,
-                    modifier = contentModifier
-                )
+            // Measure pieces without the remaining-width constraint so a long
+            // (marquee) line keeps every piece at its intrinsic width. Centering
+            // when the line fits is handled by wrapContentWidth.
+            val lineModifier = if (fits) {
+                Modifier
+                    .fillMaxWidth()
+                    .wrapContentWidth(Alignment.CenterHorizontally, unbounded = true)
             } else {
-                Text(
-                    text = display.text,
-                    style = style,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Visible,
-                    textAlign = resolvedTextAlign,
-                    modifier = contentModifier
-                )
+                Modifier.wrapContentWidth(Alignment.Start, unbounded = true)
+            }
+            Row(
+                modifier = lineModifier,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                pieces.forEachIndexed { index, piece ->
+                    val entryProgress = if (lineElapsedMs == null) {
+                        1f
+                    } else {
+                        val delayMs = index * segmentDelayMs
+                        easeOutQuart(
+                            ((lineElapsedMs - delayMs) / SEGMENT_ENTRY_MS).coerceIn(0f, 1f)
+                        )
+                    }
+                    val pieceStartMs = piece.startMs
+                    val pieceStyle = if (animateWords && pieceStartMs != null) {
+                        val rampStart = pieceStartMs - WORD_LEAD_MS
+                        val lit = ((positionMs - rampStart).toFloat() / WORD_RAMP_MS).coerceIn(0f, 1f)
+                        val alpha = DIM_ALPHA + (1f - DIM_ALPHA) * lit
+                        style.copy(color = baseColor.copy(alpha = baseColor.alpha * alpha))
+                    } else {
+                        style
+                    }
+                    Text(
+                        text = piece.text,
+                        style = pieceStyle,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Visible,
+                        textAlign = if (fits) TextAlign.Center else textAlign,
+                        modifier = Modifier
+                            .alignByBaseline()
+                            .graphicsLayer {
+                                translationY = risePx * (1f - entryProgress)
+                                alpha = entryProgress
+                            }
+                    )
+                }
             }
         }
     }
@@ -348,80 +402,5 @@ private fun DimLyricLine(
             textAlign = if (fits) TextAlign.Center else TextAlign.Start,
             modifier = if (fits) Modifier.fillMaxWidth() else Modifier
         )
-    }
-}
-
-private data class DisplaySegment(
-    val start: Int,
-    val end: Int,
-    val startMs: Long,
-    val endMs: Long
-)
-
-private data class LyricDisplay(
-    val text: String,
-    val segments: List<DisplaySegment>?
-) {
-    companion object {
-        private val tokenRegex = Regex("\\S+")
-
-        fun build(text: String, words: List<WordSegment>): LyricDisplay {
-            if (text.isEmpty() || words.isEmpty()) return LyricDisplay(text, null)
-            val joined = words.joinToString("") { it.text }
-            if (joined == text) {
-                var cursor = 0
-                val segments = ArrayList<DisplaySegment>(words.size)
-                for (word in words) {
-                    val start = cursor
-                    cursor += word.text.length
-                    if (word.text.isNotEmpty()) {
-                        segments += DisplaySegment(start, cursor, word.startMs, word.endMs)
-                    }
-                }
-                if (segments.isNotEmpty()) return LyricDisplay(text, segments)
-            }
-            // TTML/KRC spans may lose inter-word whitespace. When token counts
-            // line up, pair tokens with word timings on the original text.
-            val tokens = tokenRegex.findAll(text).toList()
-            if (tokens.size == words.size) {
-                val segments = tokens.mapIndexed { index, match ->
-                    DisplaySegment(
-                        start = match.range.first,
-                        end = match.range.last + 1,
-                        startMs = words[index].startMs,
-                        endMs = words[index].endMs
-                    )
-                }
-                return LyricDisplay(text, segments)
-            }
-            val joinedSquashed = joined.filterNot { it.isWhitespace() }
-            val textSquashed = text.filterNot { it.isWhitespace() }
-            if (joinedSquashed.isNotEmpty() && joinedSquashed == textSquashed) {
-                return LyricDisplay(joined, null)
-            }
-            return LyricDisplay(text, null)
-        }
-    }
-}
-
-private fun buildAnnotatedDisplay(
-    display: LyricDisplay,
-    positionMs: Long,
-    baseColor: Color
-): AnnotatedString {
-    val segments = display.segments ?: return AnnotatedString(display.text)
-    return buildAnnotatedString {
-        append(display.text)
-        val length = display.text.length
-        segments.forEachIndexed { index, segment ->
-            val rampStart = segment.startMs - WORD_LEAD_MS + index * WORD_STAGGER_MS
-            val lit = ((positionMs - rampStart).toFloat() / WORD_RAMP_MS).coerceIn(0f, 1f)
-            val alpha = DIM_ALPHA + (1f - DIM_ALPHA) * lit
-            addStyle(
-                style = SpanStyle(color = baseColor.copy(alpha = alpha)),
-                start = segment.start.coerceIn(0, length),
-                end = segment.end.coerceIn(0, length)
-            )
-        }
     }
 }

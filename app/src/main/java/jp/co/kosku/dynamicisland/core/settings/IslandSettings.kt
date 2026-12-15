@@ -9,7 +9,7 @@ data class IslandSettingsState(
     val lyricsEnabled: Boolean = true,
     val wordSyncEnabled: Boolean = true,
     val hideWhenIdle: Boolean = false,
-    val providerPriority: List<String> = listOf("petitlyrics", "lrclib", "netease"),
+    val providerPriority: List<String> = listOf("petitlyrics", "lyricsplus", "unison", "lrclib", "netease"),
     val providerTimeoutMs: Long = 15_000L,
     val cacheSize: Int = 256,
     val rateLimitEnabled: Boolean = true,
@@ -73,7 +73,7 @@ class IslandSettings(context: Context) {
             ?.map { it.trim().lowercase() }
             ?.filter { it.isNotEmpty() }
             .orEmpty()
-        val migrated = if (saved.isEmpty() || saved == listOf("lrclib")) {
+        val migrated = if (saved.isEmpty() || saved == LEGACY_PROVIDER_PRIORITY || saved == listOf("lrclib")) {
             DEFAULT_PROVIDER_PRIORITY
         } else {
             saved + DEFAULT_PROVIDER_PRIORITY.filterNot(saved::contains)
@@ -103,7 +103,9 @@ class IslandSettings(context: Context) {
     }
 
     companion object {
-        private val DEFAULT_PROVIDER_PRIORITY = listOf("petitlyrics", "lrclib", "netease")
+        private val DEFAULT_PROVIDER_PRIORITY =
+            listOf("petitlyrics", "lyricsplus", "unison", "lrclib", "netease")
+        private val LEGACY_PROVIDER_PRIORITY = listOf("petitlyrics", "lrclib", "netease")
         private const val PREFS_NAME = "island_settings"
         private const val KEY_LYRICS_ENABLED = "lyrics_enabled"
         private const val KEY_WORD_SYNC = "word_sync"

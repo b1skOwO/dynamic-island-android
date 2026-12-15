@@ -317,7 +317,7 @@ private fun SettingsScreen(container: AppContainer) {
                 )
                 SwitchRow(
                     title = "歌詞を表示",
-                    subtitle = "PetitLyrics・LRCLIB・NetEaseから歌詞を取得して同期表示",
+                    subtitle = "PetitLyrics・LyricsPlus・Unison・LRCLIB・NetEaseから歌詞を取得して同期表示",
                     checked = settings.lyricsEnabled,
                     onCheckedChange = { container.settings.setLyricsEnabled(it) }
                 )
@@ -437,8 +437,8 @@ private fun SettingsScreen(container: AppContainer) {
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "・プロバイダー: PetitLyrics・LRCLIB・NetEase を同梱し、結果を並列取得します。\n" +
-                        "・採点優先度: PetitLyrics → LRCLIB → NetEase（設定優先順）。NetEaseは非公式APIです。\n" +
+                    text = "・プロバイダー: PetitLyrics・LyricsPlus・Unison・LRCLIB・NetEase を同梱し、結果を並列取得します。\n" +
+                        "・採点優先度: 設定優先順（既定: PetitLyrics → LyricsPlus → Unison → LRCLIB → NetEase）を同点時の優先に使用します。NetEaseは非公式APIです。\n" +
                         "・PetitLyricsは構造化POST APIを使用します。clientAppIdの利用条件とAPIの継続性には不確実さがあります。\n" +
                         "・歌詞は同じ曲 identity (artist / title / album / 曲長秒) が 2 秒継続した場合のみ検索します。\n" +
                         "・通信できない場合や歌詞がない場合は曲名・アーティスト表示にフォールバックします。\n" +

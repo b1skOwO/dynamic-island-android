@@ -257,9 +257,9 @@ class LrcLibProvider(
     }
 
     private fun parseSearchResults(body: String, track: LyricsTrack): FetchResult {
-        val candidates: List<Pair<LyricsCandidate, FetchResult.Found>> = try {
+        val candidates: List<SearchCandidate> = try {
             val array = JSONArray(body)
-            val parsed = mutableListOf<Pair<LyricsCandidate, FetchResult.Found>>()
+            val parsed = mutableListOf<SearchCandidate>()
             for (index in 0 until array.length()) {
                 val item = array.optJSONObject(index) ?: continue
                 val title = jsonString(item, "trackName") ?: jsonString(item, "track_name") ?: continue
@@ -268,13 +268,16 @@ class LrcLibProvider(
                 if (titleSimilarity < MIN_TITLE_SIMILARITY) continue
                 val artistSimilarity = identitySimilarity(track.artist, artist)
                 val result = parseCandidate(item, fallbackDurationMs = null) as? FetchResult.Found ?: continue
-                val metadataPenalty = ((1.0 - titleSimilarity) * 8.0 + (1.0 - artistSimilarity) * 6.0).toInt()
-                parsed += LyricsCandidate(
-                    providerId = "$id-$index",
-                    priority = (priority + metadataPenalty).coerceIn(0, 10),
-                    lyrics = result.lyrics,
-                    durationMs = result.durationMs
-                ) to result
+                parsed += SearchCandidate(
+                    candidate = LyricsCandidate(
+                        providerId = "$id-$index",
+                        priority = priority,
+                        lyrics = result.lyrics,
+                        durationMs = result.durationMs
+                    ),
+                    result = result,
+                    artistSimilarity = artistSimilarity
+                )
             }
             parsed
         } catch (error: Exception) {
@@ -282,20 +285,41 @@ class LrcLibProvider(
         }
         if (candidates.isEmpty()) return FetchResult.Miss(id, "NoLyricsInSearchResults")
 
-        val synced = candidates.filter { it.second.lyrics.isSynced }
+        // Prefer timed lyrics. Within a pool, candidates whose artist matches the
+        // playing track win over a better duration match from a different artist;
+        // fall back to the loose pool when no artist match is usable.
+        val synced = candidates.filter { it.result.lyrics.isSynced }
         val chosen = chooseCandidate(track, synced)
             ?: chooseCandidate(track, candidates)
             ?: return FetchResult.Miss(id, "NoValidSearchCandidate")
-        return chosen.second
+        return chosen.result
     }
 
     private fun chooseCandidate(
         track: LyricsTrack,
-        candidates: List<Pair<LyricsCandidate, FetchResult.Found>>
-    ): Pair<LyricsCandidate, FetchResult.Found>? {
-        val best = LyricsRanker.selectBest(track, candidates.map { it.first }) ?: return null
-        return candidates.firstOrNull { it.first.providerId == best.providerId }
+        candidates: List<SearchCandidate>
+    ): SearchCandidate? {
+        if (candidates.isEmpty()) return null
+        val artistMatches = candidates.filter { it.artistSimilarity >= MIN_ARTIST_SIMILARITY }
+        if (artistMatches.isNotEmpty()) {
+            chooseRanked(track, artistMatches)?.let { return it }
+        }
+        return chooseRanked(track, candidates)
     }
+
+    private fun chooseRanked(
+        track: LyricsTrack,
+        candidates: List<SearchCandidate>
+    ): SearchCandidate? {
+        val best = LyricsRanker.selectBest(track, candidates.map { it.candidate }) ?: return null
+        return candidates.firstOrNull { it.candidate.providerId == best.providerId }
+    }
+
+    private data class SearchCandidate(
+        val candidate: LyricsCandidate,
+        val result: FetchResult.Found,
+        val artistSimilarity: Double
+    )
 
     private fun parseCandidate(json: JSONObject, fallbackDurationMs: Long?): FetchResult {
         if (json.optBoolean("instrumental", false)) return FetchResult.Miss(id, "Instrumental")
@@ -383,6 +407,7 @@ class LrcLibProvider(
     companion object {
         const val REQUEST_SPACING_MS = 250L
         const val MIN_TITLE_SIMILARITY = 0.62
+        const val MIN_ARTIST_SIMILARITY = 0.6
     }
 }
 

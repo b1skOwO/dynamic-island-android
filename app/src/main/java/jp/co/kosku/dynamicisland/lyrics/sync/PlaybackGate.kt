@@ -175,13 +175,18 @@ class PlaybackGate(
             return false
         }
         if (seeked) {
-            open = false
+            // A seek while lyrics are already showing should move the line
+            // immediately rather than blanking the island for another two
+            // seconds. Keep the sample-aware protection for a closed gate and
+            // let the stall timer close a seek that never starts moving.
+            val wasOpen = open
             progressStartSampledAtMs = null
-            lastProgressSampledAtMs = null
+            lastProgressSampledAtMs = if (wasOpen) nowMs else null
             positionExplicitlyStalled = false
             lastObservedPositionMs = effectivePositionMs
-            status = PlaybackGateStatus.AwaitingProgress
-            return false
+            open = wasOpen
+            status = if (wasOpen) PlaybackGateStatus.Open else PlaybackGateStatus.AwaitingProgress
+            return open
         }
         if (stalledSample) {
             open = false

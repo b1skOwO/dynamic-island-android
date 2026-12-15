@@ -124,9 +124,11 @@ class LyricsSyncTest {
         assertFalse(gate.update("id", 61_000, sampledAtMs = 2_000, nowMs = 2_000, isPlaying = true))
         assertTrue(gate.update("id", 63_000, sampledAtMs = 4_000, nowMs = 4_000, isPlaying = true))
 
-        // A backward seek closes immediately and requires fresh progress again.
-        assertFalse(gate.update("id", 20_000, sampledAtMs = 5_000, nowMs = 5_000, isPlaying = true))
-        assertFalse(gate.update("id", 21_000, sampledAtMs = 6_000, nowMs = 6_000, isPlaying = true))
+        // Once lyrics are visible, a backward seek keeps them visible and moves
+        // the line to the new position instead of blanking the island for 2s.
+        assertTrue(gate.update("id", 20_000, sampledAtMs = 5_000, nowMs = 5_000, isPlaying = true))
+        assertEquals(PlaybackGateStatus.Open, gate.status)
+        assertTrue(gate.update("id", 21_000, sampledAtMs = 6_000, nowMs = 6_000, isPlaying = true))
         assertTrue(gate.update("id", 23_000, sampledAtMs = 8_000, nowMs = 8_000, isPlaying = true))
     }
 
@@ -181,25 +183,28 @@ class LyricsSyncTest {
     }
 
     @Test
-    fun playbackGateClosesOpenInterpolatedPlaybackOnSeek() {
+    fun playbackGateKeepsOpenPlaybackAcrossSeek() {
         val gate = openedInterpolatedGate()
         // The raw anchor is 1_000ms, but interpolation expects about 4_100ms now.
         // A position below the raw anchor is an unambiguous backward seek.
-        assertFalse(gate.update("id", 500, sampledAtMs = 3_100, nowMs = 3_100, isPlaying = true))
-        assertEquals(PlaybackGateStatus.AwaitingProgress, gate.status)
-        assertFalse(gate.isOpen)
+        assertTrue(gate.update("id", 500, sampledAtMs = 3_100, nowMs = 3_100, isPlaying = true))
+        assertEquals(PlaybackGateStatus.Open, gate.status)
+        assertTrue(gate.isOpen)
+        // Subsequent forward movement keeps the gate open and starts a fresh
+        // progress measurement for the new position.
+        assertTrue(gate.update("id", 500, sampledAtMs = 3_100, nowMs = 4_100, isPlaying = true))
     }
 
     @Test
-    fun playbackGateDetectsBackwardSeekWhenMediaSessionTimestampRegresses() {
+    fun playbackGateKeepsOpenPlaybackWhenMediaSessionTimestampRegresses() {
         val gate = openedInterpolatedGate()
         assertTrue(gate.update("id", 1_500, sampledAtMs = 500, nowMs = 4_000, isPlaying = true))
 
         // A fallback timestamp can be replaced by lastPositionUpdateTime; compare
         // the re-anchored estimate with the prior estimate, not timestamp ordering.
-        assertFalse(gate.update("id", 0, sampledAtMs = 400, nowMs = 4_000, isPlaying = true))
-        assertEquals(PlaybackGateStatus.AwaitingProgress, gate.status)
-        assertFalse(gate.isOpen)
+        assertTrue(gate.update("id", 0, sampledAtMs = 400, nowMs = 4_000, isPlaying = true))
+        assertEquals(PlaybackGateStatus.Open, gate.status)
+        assertTrue(gate.isOpen)
     }
 
     @Test

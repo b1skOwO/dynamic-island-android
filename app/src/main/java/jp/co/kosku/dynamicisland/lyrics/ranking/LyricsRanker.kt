@@ -19,7 +19,8 @@ data class RankedCandidate(
     val medianGapMs: Long?,
     val driftMs: Long?,
     val durationDeltaMs: Long,
-    val alignedLines: Int
+    val alignedLines: Int,
+    val isVerified: Boolean = false
 )
 
 /** Pure, UI-free ranking of provider candidates. */
@@ -29,8 +30,12 @@ object LyricsRanker {
     const val MAX_MEDIAN_GAP_MS = 2_500L
     const val MAX_DRIFT_MS = 1_500L
     const val MAX_ALIGN_LINES = 200
+    const val MIN_AGREEING_LINES = 3
+    const val VERIFIED_DURATION_BONUS = 5.0
 
     private data class Alignment(val matchedLines: Int, val medianGapMs: Long, val driftMs: Long)
+
+    private data class AlignLine(val key: String, val startMs: Long)
 
     fun rank(track: LyricsTrack, candidates: List<LyricsCandidate>): List<RankedCandidate> {
         val structurallyValid = candidates.filter { isStructurallyValid(track, it) }
@@ -44,13 +49,14 @@ object LyricsRanker {
         for ((candidate, lines) in prepared) {
             val alignment = bestAlignment(lines, prepared.filter { it.first !== candidate })
             if (alignment != null) {
-                if (alignment.matchedLines > 0 && alignment.medianGapMs > MAX_MEDIAN_GAP_MS) continue
-                if (alignment.matchedLines > 1 && alignment.driftMs > MAX_DRIFT_MS) continue
+                if (alignment.medianGapMs > MAX_MEDIAN_GAP_MS) continue
+                if (alignment.driftMs > MAX_DRIFT_MS) continue
             }
             val candidateDurationMs = candidate.durationMs
             val durationDelta = if (track.durationMs > 0L && candidateDurationMs != null && candidateDurationMs > 0L) {
                 abs(candidateDurationMs - track.durationMs)
             } else 0L
+            val isVerified = track.durationMs > 0L && candidateDurationMs != null && candidateDurationMs > 0L
             var score = 100.0 - durationDelta / 100.0
             if (alignment != null) {
                 score -= alignment.medianGapMs / 100.0
@@ -59,8 +65,18 @@ object LyricsRanker {
             }
             if (candidate.lyrics.hasWordSync) score += 15.0
             if (candidate.lyrics.isSynced) score += 5.0
-            score -= candidate.priority.coerceIn(0, 10) * 3.0
-            ranked += RankedCandidate(candidate, score, alignment?.medianGapMs, alignment?.driftMs, durationDelta, alignment?.matchedLines ?: 0)
+            // Prefer a provider-reported length when one is available. Priority is only
+            // a tie-breaker here so adding providers does not distort the score range.
+            if (isVerified) score += VERIFIED_DURATION_BONUS
+            ranked += RankedCandidate(
+                candidate = candidate,
+                score = score,
+                medianGapMs = alignment?.medianGapMs,
+                driftMs = alignment?.driftMs,
+                durationDeltaMs = durationDelta,
+                alignedLines = alignment?.matchedLines ?: 0,
+                isVerified = isVerified
+            )
         }
         return ranked.sortedWith(
             compareByDescending<RankedCandidate> { it.score }
@@ -104,25 +120,60 @@ object LyricsRanker {
     }
 
     private fun align(a: List<SyncedLine>, b: List<SyncedLine>): Alignment? {
-        if (a.isEmpty() || b.isEmpty()) return null
-        val index = HashMap<String, Long>(b.size * 2)
-        for (line in b) {
-            val key = ParserSupport.normalizeForCompare(line.text)
-            if (key.isNotEmpty()) index.putIfAbsent(key, line.startMs)
+        val left = alignLines(a)
+        val right = alignLines(b)
+        if (left.isEmpty() || right.isEmpty()) return null
+
+        // LCS of the two line sequences. A line text can repeat (a chorus is the
+        // common case); matching every occurrence to the first occurrence of the
+        // same text creates huge artificial gaps and rejects valid candidates.
+        val columns = right.size + 1
+        val common = IntArray((left.size + 1) * columns)
+        for (row in left.indices.reversed()) {
+            val rowOffset = row * columns
+            val nextOffset = (row + 1) * columns
+            for (column in right.indices.reversed()) {
+                common[rowOffset + column] =
+                    if (left[row].key == right[column].key) {
+                        common[nextOffset + column + 1] + 1
+                    } else {
+                        maxOf(common[nextOffset + column], common[rowOffset + column + 1])
+                    }
+            }
         }
-        val gaps = ArrayList<Long>(minOf(a.size, MAX_ALIGN_LINES))
-        for (line in a) {
-            if (gaps.size >= MAX_ALIGN_LINES) break
-            val key = ParserSupport.normalizeForCompare(line.text)
-            if (key.isNotEmpty()) index[key]?.let { gaps += line.startMs - it }
+
+        val gaps = ArrayList<Long>(minOf(left.size, right.size))
+        var row = 0
+        var column = 0
+        while (row < left.size && column < right.size) {
+            if (left[row].key == right[column].key) {
+                gaps += left[row].startMs - right[column].startMs
+                row++
+                column++
+            } else if (common[(row + 1) * columns + column] >= common[row * columns + column + 1]) {
+                row++
+            } else {
+                column++
+            }
         }
-        if (gaps.isEmpty()) return null
+        // A couple of shared generic lines ("Yeah", a repeated hook) are too weak
+        // to judge timing. Require at least three agreeing lines.
+        if (gaps.size < MIN_AGREEING_LINES) return null
+
         val medianGap = median(gaps.map { abs(it) })
-        val drift = if (gaps.size < 2) 0L else {
-            val half = gaps.size / 2
-            abs(median(gaps.subList(half, gaps.size)) - median(gaps.subList(0, half)))
-        }
+        val half = gaps.size / 2
+        val drift = abs(median(gaps.subList(half, gaps.size)) - median(gaps.subList(0, half)))
         return Alignment(gaps.size, medianGap, drift)
+    }
+
+    private fun alignLines(lines: List<SyncedLine>): List<AlignLine> {
+        val result = ArrayList<AlignLine>(minOf(lines.size, MAX_ALIGN_LINES))
+        for (line in lines) {
+            if (result.size >= MAX_ALIGN_LINES) break
+            val key = ParserSupport.normalizeForCompare(line.text)
+            if (key.isNotEmpty()) result += AlignLine(key, line.startMs)
+        }
+        return result
     }
 
     private fun median(values: List<Long>): Long {
