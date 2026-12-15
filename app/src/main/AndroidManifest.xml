@@ -15,9 +15,9 @@
     <!-- Optional special access for local foreground-app detection. -->
     <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
     <!--
-        Needed to resolve app labels/icons for notifications posted by arbitrary
-        apps. This build is distributed outside Google Play, where
-        QUERY_ALL_PACKAGES is allowed.
+        Needed to enumerate installed apps for the hide-on-selected-app picker and
+        to resolve labels/icons for notifications posted by arbitrary apps. This
+        build is distributed outside Google Play, where QUERY_ALL_PACKAGES is allowed.
     -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission"

@@ -10,9 +10,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
-import android.graphics.Rect
-import android.graphics.Region
-import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.provider.Settings
@@ -46,9 +43,6 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.lang.reflect.InvocationHandler
-import java.lang.reflect.Method
-import java.lang.reflect.Proxy
 
 /**
  * Persistent foreground service that hosts the island Compose UI in a
@@ -65,7 +59,6 @@ class IslandOverlayService : Service() {
 
     private var lifecycleOwner: OverlayLifecycleOwner? = null
     private var composeView: ComposeView? = null
-    private var touchRegionController: OverlayTouchableRegionController? = null
     private var overlayParams: WindowManager.LayoutParams? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var settingsJob: Job? = null
@@ -141,29 +134,25 @@ class IslandOverlayService : Service() {
             return
         }
         val owner = OverlayLifecycleOwner().apply { create() }
-        val touchRegion = OverlayTouchableRegionController()
         val view = ComposeView(this).apply {
             // Compose requires all three owners before the view is attached.
             setViewTreeLifecycleOwner(owner)
             setViewTreeViewModelStoreOwner(owner)
             setViewTreeSavedStateRegistryOwner(owner)
             setContent {
-                DynamicIslandRoot(container, onIslandBoundsChanged = touchRegion::update)
+                DynamicIslandRoot(container)
             }
         }
         val params = buildLayoutParams()
         try {
             manager.addView(view, params)
-            touchRegion.install(view)
         } catch (e: Exception) {
             Log.e(TAG, "Unable to add overlay window", e)
-            touchRegion.close()
             owner.destroy()
             stopSelf()
             return
         }
         composeView = view
-        touchRegionController = touchRegion
         overlayParams = params
         lifecycleOwner = owner
         owner.resume()
@@ -176,8 +165,6 @@ class IslandOverlayService : Service() {
     private fun removeOverlay() {
         val view = composeView
         composeView = null
-        touchRegionController?.close()
-        touchRegionController = null
         overlayParams = null
         if (view != null) {
             try {
@@ -280,7 +267,7 @@ class IslandOverlayService : Service() {
         if (!view.isAttachedToWindow) return
         val params = overlayParams ?: return
         val x = dpToPx(state.offsetXDp)
-        val y = dpToPx(state.offsetYDp)
+        val y = dpToPx(state.offsetYDp + TOP_OFFSET_DP)
         if (params.x == x && params.y == y) return
         params.x = x
         params.y = y
@@ -296,10 +283,10 @@ class IslandOverlayService : Service() {
     private fun buildLayoutParams(): WindowManager.LayoutParams =
         WindowManager.LayoutParams().apply {
             val settings = container.settings.state.value
-            // Keep a fixed, bounded surface so WindowManager does not resize
-            // the overlay on each Compose expansion frame.
-            width = WindowManager.LayoutParams.MATCH_PARENT
-            height = dpToPx(MAX_WINDOW_HEIGHT_DP)
+            // Match the window to the island so transparent space never blocks
+            // touches to the app underneath it.
+            width = WindowManager.LayoutParams.WRAP_CONTENT
+            height = WindowManager.LayoutParams.WRAP_CONTENT
             type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
             flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
@@ -308,7 +295,7 @@ class IslandOverlayService : Service() {
             format = PixelFormat.TRANSLUCENT
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             x = dpToPx(settings.offsetXDp)
-            y = dpToPx(settings.offsetYDp)
+            y = dpToPx(settings.offsetYDp + TOP_OFFSET_DP)
             layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             title = "DynamicIslandOverlay"
@@ -378,8 +365,8 @@ class IslandOverlayService : Service() {
         private const val TAG = "IslandOverlayService"
         private const val CHANNEL_ID = "island_service"
         private const val NOTIFICATION_ID = 1001
+        private const val TOP_OFFSET_DP = 6
         private const val ACTION_STOP = "jp.co.kosku.dynamicisland.action.STOP_OVERLAY"
-        private const val MAX_WINDOW_HEIGHT_DP = 520
 
         /** Starts (or re-delivers START to) the foreground overlay service. */
         fun start(context: Context) {
@@ -399,103 +386,5 @@ class IslandOverlayService : Service() {
                 Log.w(TAG, "Unable to stop overlay service", e)
             }
         }
-    }
-}
-
-/**
- * Restricts an application-overlay window to the island's rectangle. Android
- * exposes this ViewTreeObserver API as hidden; reflection is best-effort and
- * can be rejected for targetSdk 35, so real-device verification is required.
- */
-private class OverlayTouchableRegionController {
-    @Volatile
-    private var boundsInWindow: Rect? = null
-    private var view: ComposeView? = null
-    private var observer: Any? = null
-    private var listener: Any? = null
-    private var removeListenerMethod: Method? = null
-
-    fun install(composeView: ComposeView): Boolean {
-        view = composeView
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
-        return try {
-            val observerInstance = composeView.viewTreeObserver
-            val observerClass = Class.forName("android.view.ViewTreeObserver")
-            val listenerClass = Class.forName(
-                "android.view.ViewTreeObserver\$OnComputeInternalInsetsListener"
-            )
-            val infoClass = Class.forName("android.view.ViewTreeObserver\$InternalInsetsInfo")
-            val addMethod = observerClass.getDeclaredMethod(
-                "addOnComputeInternalInsetsListener",
-                listenerClass
-            ).apply { isAccessible = true }
-            val removeMethod = observerClass.getDeclaredMethod(
-                "removeOnComputeInternalInsetsListener",
-                listenerClass
-            ).apply { isAccessible = true }
-            val regionField = infoClass.getField("touchableRegion")
-            val setInsetsMethod = infoClass.getMethod("setTouchableInsets", Int::class.javaPrimitiveType)
-            val regionMode = infoClass.getField("TOUCHABLE_INSETS_REGION").getInt(null)
-            val handler = InvocationHandler { _, method, args ->
-                when (method.name) {
-                    "onComputeInternalInsets" -> {
-                        val info = args?.firstOrNull() ?: return@InvocationHandler null
-                        setInsetsMethod.invoke(info, regionMode)
-                        val region = regionField.get(info) as Region
-                        val bounds = boundsInWindow
-                        if (bounds == null || bounds.isEmpty) region.setEmpty() else region.set(bounds)
-                        null
-                    }
-                    "toString" -> "IslandTouchableRegionListener"
-                    "hashCode" -> System.identityHashCode(this)
-                    "equals" -> false
-                    else -> null
-                }
-            }
-            val listenerProxy = Proxy.newProxyInstance(
-                listenerClass.classLoader,
-                arrayOf(listenerClass),
-                handler
-            )
-            addMethod.invoke(observerInstance, listenerProxy)
-            observer = observerInstance
-            listener = listenerProxy
-            removeListenerMethod = removeMethod
-            true
-        } catch (e: Throwable) {
-            Log.w(
-                "IslandOverlayService",
-                "Touchable-region reflection unavailable; island bounds may not pass touches through",
-                e
-            )
-            false
-        }
-    }
-
-    fun update(bounds: Rect?) {
-        val copy = bounds?.let(::Rect)
-        if (boundsInWindow == copy) return
-        boundsInWindow = copy
-        // Invalidating schedules a traversal; the internal-insets callback then
-        // publishes the latest region without resizing the WindowManager surface.
-        view?.postInvalidateOnAnimation()
-    }
-
-    fun close() {
-        val oldObserver = observer
-        val oldListener = listener
-        val removeMethod = removeListenerMethod
-        if (oldObserver != null && oldListener != null && removeMethod != null) {
-            try {
-                removeMethod.invoke(oldObserver, oldListener)
-            } catch (e: Exception) {
-                Log.w("IslandOverlayService", "Unable to remove touch-region listener", e)
-            }
-        }
-        observer = null
-        listener = null
-        removeListenerMethod = null
-        view = null
-        boundsInWindow = null
     }
 }

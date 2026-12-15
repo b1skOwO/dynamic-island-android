@@ -177,7 +177,9 @@ class LrcLibProvider(
         if (candidates.isEmpty()) return FetchResult.Miss(id, "NoLyricsInSearchResults")
 
         val synced = candidates.filter { it.second.lyrics.isSynced }
-        val chosen = chooseCandidate(track, synced.ifEmpty { candidates }) ?: return FetchResult.Miss(id, "NoValidSearchCandidate")
+        val chosen = chooseCandidate(track, synced)
+            ?: chooseCandidate(track, candidates)
+            ?: return FetchResult.Miss(id, "NoValidSearchCandidate")
         return chosen.second
     }
 

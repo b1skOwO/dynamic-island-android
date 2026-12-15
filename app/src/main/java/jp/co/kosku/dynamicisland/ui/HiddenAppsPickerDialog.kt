@@ -1,7 +1,7 @@
 package jp.co.kosku.dynamicisland.ui
 
 import android.content.Context
-import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.compose.foundation.clickable
@@ -30,11 +30,78 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-private data class HiddenAppEntry(
+internal const val STALE_HIDDEN_APP_LABEL = "アプリ一覧に見つかりません"
+
+internal data class HiddenAppRecord(
+    val packageName: String,
+    val label: String?,
+    val enabled: Boolean,
+    val hasCode: Boolean
+)
+
+internal data class HiddenAppEntry(
     val packageName: String,
     val label: String,
     val isStale: Boolean = false
 )
+
+internal fun normalizeHiddenAppLabel(packageName: String, rawLabel: String?): String {
+    if (rawLabel == null || rawLabel.isBlank() || rawLabel == packageName) {
+        return packageName
+    }
+    return rawLabel
+}
+
+internal fun mapInstalledApps(
+    records: List<HiddenAppRecord>,
+    selfPackageName: String?
+): List<HiddenAppEntry> {
+    val seenPackages = HashSet<String>()
+    val entries = ArrayList<HiddenAppEntry>()
+    records.forEach { record ->
+        val packageName = record.packageName
+        if (selfPackageName != null && packageName == selfPackageName) return@forEach
+        if (!record.enabled || !record.hasCode) return@forEach
+        if (!seenPackages.add(packageName)) return@forEach
+        entries.add(
+            HiddenAppEntry(
+                packageName = packageName,
+                label = normalizeHiddenAppLabel(packageName, record.label)
+            )
+        )
+    }
+    return entries.sortedWith(
+        compareBy<HiddenAppEntry> { it.label.lowercase() }.thenBy { it.packageName }
+    )
+}
+
+internal fun buildHiddenAppEntries(
+    installedEntries: List<HiddenAppEntry>,
+    selectedPackageIds: Set<String>,
+    staleLabel: String = STALE_HIDDEN_APP_LABEL
+): List<HiddenAppEntry> {
+    val installedPackages = installedEntries.mapTo(HashSet()) { it.packageName }
+    val staleEntries = selectedPackageIds
+        .filterNot { it in installedPackages }
+        .sorted()
+        .map { packageName ->
+            HiddenAppEntry(
+                packageName = packageName,
+                label = staleLabel,
+                isStale = true
+            )
+        }
+    return installedEntries + staleEntries
+}
+
+internal fun toggleHiddenAppSelection(
+    selectedPackageIds: Set<String>,
+    packageName: String
+): Set<String> = if (packageName in selectedPackageIds) {
+    selectedPackageIds - packageName
+} else {
+    selectedPackageIds + packageName
+}
 
 @Composable
 fun HiddenAppsPickerDialog(
@@ -48,33 +115,19 @@ fun HiddenAppsPickerDialog(
     LaunchedEffect(context) {
         val appContext = context.applicationContext
         apps = withContext(Dispatchers.IO) {
-            loadLauncherApps(appContext)
+            loadInstalledApps(appContext)
         }
     }
 
     val entries = remember(apps, selectedPackageIds) {
-        val installed = apps.orEmpty()
-        val installedPackages = installed.mapTo(HashSet()) { it.packageName }
-        val staleEntries = selectedPackageIds
-            .filterNot { it in installedPackages }
-            .sorted()
-            .map { packageName ->
-                HiddenAppEntry(
-                    packageName = packageName,
-                    label = "アプリ一覧に見つかりません",
-                    isStale = true
-                )
-            }
-        installed + staleEntries
+        buildHiddenAppEntries(
+            installedEntries = apps.orEmpty(),
+            selectedPackageIds = selectedPackageIds
+        )
     }
 
     val toggle: (String) -> Unit = { packageName ->
-        val updated = if (packageName in selectedPackageIds) {
-            selectedPackageIds - packageName
-        } else {
-            selectedPackageIds + packageName
-        }
-        onSelectionChanged(updated)
+        onSelectionChanged(toggleHiddenAppSelection(selectedPackageIds, packageName))
     }
 
     AlertDialog(
@@ -136,33 +189,33 @@ fun HiddenAppsPickerDialog(
     )
 }
 
-private fun loadLauncherApps(context: Context): List<HiddenAppEntry> = try {
+private fun loadInstalledApps(context: Context): List<HiddenAppEntry> = try {
     val packageManager = context.packageManager
-    val intent = Intent(Intent.ACTION_MAIN).apply {
-        addCategory(Intent.CATEGORY_LAUNCHER)
-    }
-    val resolveInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        packageManager.queryIntentActivities(
-            intent,
-            PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+    val applicationInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        packageManager.getInstalledApplications(
+            PackageManager.ApplicationInfoFlags.of(0L)
         )
     } else {
         @Suppress("DEPRECATION")
-        packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+        packageManager.getInstalledApplications(0)
     }
-    val appsByPackage = linkedMapOf<String, String>()
-    resolveInfos.forEach { resolveInfo ->
-        val packageName = resolveInfo.activityInfo?.packageName ?: return@forEach
-        if (packageName == context.packageName || packageName in appsByPackage) return@forEach
-        val label = resolveInfo.loadLabel(packageManager)
-            ?.toString()
-            ?.takeIf { it.isNotBlank() }
-            ?: packageName
-        appsByPackage[packageName] = label
+    val records = applicationInfos.map { appInfo ->
+        val rawLabel: String? = try {
+            packageManager.getApplicationLabel(appInfo)?.toString()
+        } catch (_: Exception) {
+            null
+        }
+        HiddenAppRecord(
+            packageName = appInfo.packageName,
+            label = rawLabel,
+            enabled = appInfo.enabled,
+            hasCode = (appInfo.flags and ApplicationInfo.FLAG_HAS_CODE) != 0
+        )
     }
-    appsByPackage
-        .map { (packageName, label) -> HiddenAppEntry(packageName, label) }
-        .sortedWith(compareBy<HiddenAppEntry> { it.label.lowercase() }.thenBy { it.packageName })
+    mapInstalledApps(
+        records = records,
+        selfPackageName = context.packageName
+    )
 } catch (_: Exception) {
     emptyList()
 }

@@ -86,6 +86,41 @@ class LyricsProviderTest {
     }
 
     @Test
+    fun searchFallbackUsesPlainCandidateWhenSyncedCandidateIsInvalid() = runBlocking {
+        val fake = FakeLyricsHttpClient()
+        fake.reserve("exact lookup miss", HttpResponse(404, "")) { it.contains("/api/get") }
+        fake.reserve(
+            "search returns mismatched synced and matching plain results",
+            HttpResponse(
+                200,
+                """
+                    [
+                      {
+                        "duration": 250.0,
+                        "syncedLyrics": "[00:12.34]First line\n[00:15.67]Second line"
+                      },
+                      {
+                        "duration": 200.0,
+                        "plainLyrics": "plain fallback"
+                      }
+                    ]
+                """.trimIndent()
+            )
+        ) { it.contains("/api/search") }
+
+        val result = LrcLibProvider(httpClient = fake).fetch(
+            track(album = "").copy(durationMs = 200_000L)
+        )
+
+        assertTrue(result is FetchResult.Found)
+        val found = result as FetchResult.Found
+        assertFalse(found.lyrics.isSynced)
+        assertEquals("plain fallback", found.lyrics.plainText)
+        assertEquals(2, fake.requestedUrls.size)
+        assertTrue(fake.requestedUrls[1].contains("/api/search"))
+    }
+
+    @Test
     fun plainLyricsRestoresEscapedQuotesAndNewline() = runBlocking {
         val fake = FakeLyricsHttpClient()
         val track = track(album = "")

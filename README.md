@@ -112,7 +112,7 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 | `POST_NOTIFICATIONS` | Android 13+ で常駐通知を表示 |
 | `INTERNET` | LRCLIB への歌詞取得 |
 | `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | バッテリー最適化の除外をユーザーに依頼 |
-| `QUERY_ALL_PACKAGES` | 通知元アプリのラベル・アイコン解決（Google Play 外配布前提） |
+| `QUERY_ALL_PACKAGES` | 通知元アプリのラベル・アイコン解決、非表示対象アプリ一覧の取得（Google Play 外配布前提） |
 | `PACKAGE_USAGE_STATS` | 選択したアプリが前面にあるかの判定（機能を有効にした場合のみ） |
 
 `android:allowBackup="true"` は意図的に有効にしています。Androidのバックアップ／端末移行で、選択アプリなどのローカル設定を引き継げるようにするためです。アプリはアカウントや認証情報を保存しません。
@@ -208,7 +208,7 @@ ANDROID_HOME=/workspace/.android-sdk ANDROID_SDK_ROOT=/workspace/.android-sdk \
 
 ### 最終確認結果
 
-- 変更後に上記コマンドを実行し、**BUILD SUCCESSFUL（exit code 0）** を確認しました。debug の単体テストは 53 件で、49 件成功・失敗 0 件・4 件 skip です。skip はローカルJUnit環境のAndroid `org.json` stubが機能しないため `LyricsProviderTest` が条件付きskipした4ケースです。`org.json` 依存は追加していません。
+- 変更後に上記コマンドを実行し、**BUILD SUCCESSFUL（exit code 0）** を確認しました。debug の単体テストは 59 件で、55 件成功・失敗 0 件・4 件 skip です。skip はローカルJUnit環境のAndroid `org.json` stubが機能しないため `LyricsProviderTest` が条件付きskipした4ケースです。`org.json` 依存は追加していません。
 - デバッグ APK: `app/build/outputs/apk/debug/app-debug.apk`。
 - 実機・エミュレータでのインストールや動作確認は行っていません（Xiaomi 実機は未接続）。instrumentation テストもありません。
 
@@ -216,11 +216,12 @@ ANDROID_HOME=/workspace/.android-sdk ANDROID_SDK_ROOT=/workspace/.android-sdk \
 
 ## テストカバレッジ
 
-JVM 単体テストは 9 ファイル・53 ケースで、Android フレームワークに依存しないロジックを対象にしています。
+JVM 単体テストは 10 ファイル・59 ケースで、Android フレームワークに依存しないロジックを対象にしています。
 
 | ファイル | 件数 | 対象 |
 |---|---|---|
 | `core/foreground/ForegroundAppTrackerTest.kt` | 8 | 前面イベントの追跡、選択アプリによる非表示判定、権限なし・検知失敗時のfail-open |
+| `ui/HiddenAppsPickerDialogTest.kt` | 6 | インストール済みアプリの変換、除外・重複排除、ラベル補完、並べ替え、古い選択、選択切り替え |
 | `domain/StateCoordinatorTest.kt` | 4 | 再生中メディア、通知元の一時表示、一時停止メディアとタイマーの優先順位 |
 | `domain/TimerDetectorTest.kt` | 2 | 通知からのタイマー検出と誤検出防止 |
 | `lyrics/LyricsParserTest.kt` | 9 | LRC/KRC/TTMLの解析、安全上限、不正XML、外部エンティティ拒否 |

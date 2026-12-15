@@ -1,6 +1,5 @@
 package jp.co.kosku.dynamicisland.ui.island
 
-import android.graphics.Rect
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.fadeIn
@@ -45,7 +44,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -61,8 +59,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.boundsInRoot
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -83,7 +79,6 @@ import jp.co.kosku.dynamicisland.ui.lyrics.CollapsedLyricLine
 import jp.co.kosku.dynamicisland.ui.lyrics.LyricsView
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlin.math.roundToInt
 import java.util.Locale
 
 private val IslandBlack = Color(0xFF050507)
@@ -108,15 +103,11 @@ private val IslandColorScheme = darkColorScheme(
 )
 
 /**
- * Root of the overlay UI. The WindowManager surface is fixed-size; only the
- * island content changes size. Bounds are reported so the overlay can limit
- * touch interception to the visible island rectangle.
+ * Root of the overlay UI. The WindowManager surface wraps the visible island
+ * content so touches outside the island reach the app underneath.
  */
 @Composable
-fun DynamicIslandRoot(
-    container: AppContainer,
-    onIslandBoundsChanged: (Rect?) -> Unit = {}
-) {
+fun DynamicIslandRoot(container: AppContainer) {
     val state by container.islandState.collectAsState()
     val artwork by container.artwork.collectAsState()
     val settings by container.settings.state.collectAsState()
@@ -125,7 +116,6 @@ fun DynamicIslandRoot(
 
     val primary = state.primary
     if (primary is IslandContent.Idle && primary.hideCompletely) {
-        SideEffect { onIslandBoundsChanged(null) }
         return
     }
 
@@ -145,7 +135,7 @@ fun DynamicIslandRoot(
 
     MaterialTheme(colorScheme = IslandColorScheme) {
         Box(
-            modifier = Modifier.fillMaxSize().padding(top = 6.dp),
+            modifier = Modifier,
             contentAlignment = Alignment.TopCenter
         ) {
             Surface(
@@ -157,17 +147,6 @@ fun DynamicIslandRoot(
                 modifier = Modifier
                     .widthIn(max = panelWidth)
                     .graphicsLayer { translationX = dragX.value }
-                    .onGloballyPositioned { coordinates ->
-                        val bounds = coordinates.boundsInRoot()
-                        onIslandBoundsChanged(
-                            Rect(
-                                bounds.left.roundToInt(),
-                                bounds.top.roundToInt(),
-                                bounds.right.roundToInt(),
-                                bounds.bottom.roundToInt()
-                            )
-                        )
-                    }
                     .pointerInput(canExpand) {
                         if (!canExpand) return@pointerInput
                         detectHorizontalDragGestures(
