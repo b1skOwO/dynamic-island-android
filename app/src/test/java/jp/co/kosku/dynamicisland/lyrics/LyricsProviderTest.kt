@@ -76,6 +76,36 @@ class LyricsProviderTest {
     }
 
     @Test
+    fun titleMatchWithFeatureSuffixSurvivesArtistSpellingMismatch() = runBlocking {
+        val fake = FakeLyricsHttpClient()
+        val searchBody = """[{"trackName":"Song feat. Guest","artistName":"Different Singer","duration":180,"syncedLyrics":"[00:00.00]Found by title"}]"""
+        fake.reserve("exact lookup miss", HttpResponse(404, "")) { it.contains("/api/get") }
+        fake.reserve("title match with mismatched artist", HttpResponse(200, searchBody)) { it.contains("/api/search?q=") }
+
+        val result = LrcLibProvider(httpClient = fake, interRequestDelayMs = 0L).fetch(track(album = ""))
+
+        assertTrue("artist mismatch is a score penalty, not a hard rejection", result is FetchResult.Found)
+        assertEquals("Found by title", (result as FetchResult.Found).lyrics.syncedLines.first().text)
+    }
+
+    @Test
+    fun exactArtistCandidateOutranksSameTitleCandidateWithDifferentArtist() = runBlocking {
+        val fake = FakeLyricsHttpClient()
+        val searchBody = """
+            [
+              {"trackName":"Song","artistName":"Different Singer","duration":180,"syncedLyrics":"[00:00.00]Wrong artist"},
+              {"trackName":"Song","artistName":"Artist","duration":180,"syncedLyrics":"[00:00.00]Correct artist"}
+            ]
+        """.trimIndent()
+        fake.reserve("exact lookup miss", HttpResponse(404, "")) { it.contains("/api/get") }
+        fake.reserve("rank title matches", HttpResponse(200, searchBody)) { it.contains("/api/search?q=") }
+
+        val result = LrcLibProvider(httpClient = fake, interRequestDelayMs = 0L).fetch(track(album = ""))
+
+        assertEquals("Correct artist", (result as FetchResult.Found).lyrics.syncedLines.first().text)
+    }
+
+    @Test
     fun searchFallbackUsesPlainCandidateWhenSyncedCandidateIsInvalid() = runBlocking {
         val fake = FakeLyricsHttpClient()
         fake.reserve("exact lookup miss", HttpResponse(404, "")) { it.contains("/api/get") }

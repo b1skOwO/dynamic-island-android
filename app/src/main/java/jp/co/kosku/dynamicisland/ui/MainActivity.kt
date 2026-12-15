@@ -455,10 +455,17 @@ private fun SettingsScreen(container: AppContainer) {
                 modifier = Modifier.fillMaxWidth().padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val displayReason by container.lyricsDisplayReason.collectAsState()
                 Text(
                     text = "歌詞検索の診断（直近20件）",
                     fontSize = 15.sp,
                     fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "現在の歌詞表示: ${displayReason.label}",
+                    fontSize = 12.sp,
+                    color = TextSecondaryColor,
+                    lineHeight = 17.sp
                 )
                 Text(
                     text = if (petitLyricsSuspected) {
@@ -469,6 +476,12 @@ private fun SettingsScreen(container: AppContainer) {
                     fontSize = 12.sp,
                     color = if (petitLyricsSuspected) Color(0xFFFFB74D) else TextSecondaryColor,
                     lineHeight = 17.sp
+                )
+                Text(
+                    text = "found:synced＝同期歌詞あり、found:plain＝時刻情報なし（同期表示の対象外）。同期歌詞も、歌詞表示ON・再生中・再生位置の連続進行確認後に表示されます。",
+                    fontSize = 11.sp,
+                    color = TextSecondaryColor,
+                    lineHeight = 16.sp
                 )
                 Text(
                     text = "履歴はこの端末のメモリ内に最大20件保持し、外部送信しません。",
@@ -586,7 +599,7 @@ private fun describeIsland(state: IslandUiState): String = when (val primary = s
     is IslandContent.Media -> {
         val title = primary.snapshot.title.ifBlank { "再生中" }
         val artist = primary.snapshot.artist
-        val lyrics = if (primary.lyricsUiState is jp.co.kosku.dynamicisland.lyrics.model.LyricsUiState.Active) "歌詞同期中" else "歌詞なし"
+        val lyrics = if (primary.lyricsUiState is jp.co.kosku.dynamicisland.lyrics.model.LyricsUiState.Active) "歌詞同期中" else "歌詞非表示"
         "表示中: 音楽 — " + listOf(title, artist).filter { it.isNotBlank() }.joinToString(" / ") + " ($lyrics)"
     }
     is IslandContent.Timer -> "表示中: タイマー — ${primary.title}"

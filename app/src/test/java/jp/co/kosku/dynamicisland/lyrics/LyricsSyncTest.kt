@@ -4,6 +4,7 @@ import jp.co.kosku.dynamicisland.lyrics.model.Lyrics
 import jp.co.kosku.dynamicisland.lyrics.model.SyncedLine
 import jp.co.kosku.dynamicisland.lyrics.sync.LyricsTimeline
 import jp.co.kosku.dynamicisland.lyrics.sync.PlaybackGate
+import jp.co.kosku.dynamicisland.lyrics.sync.PlaybackGateStatus
 import jp.co.kosku.dynamicisland.lyrics.sync.PositionResolver
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -86,8 +87,9 @@ class LyricsSyncTest {
         assertFalse(gate.update("id", 4_000, sampledAtMs = 5_000, nowMs = 5_000, isPlaying = true))
         assertTrue(gate.update("id", 6_000, sampledAtMs = 7_000, nowMs = 7_000, isPlaying = true))
 
-        // stalled position for 5s closes
-        assertFalse(gate.update("id", 6_000, sampledAtMs = 7_000, nowMs = 12_000, isPlaying = true))
+        // A newly delivered unchanged position is explicit evidence of a stall.
+        assertFalse(gate.update("id", 6_000, sampledAtMs = 12_000, nowMs = 12_000, isPlaying = true))
+        assertEquals(PlaybackGateStatus.Stalled, gate.status)
 
         // track change closes immediately
         assertFalse(gate.update("id2", 0, sampledAtMs = 13_000, nowMs = 13_000, isPlaying = true))
@@ -95,7 +97,7 @@ class LyricsSyncTest {
     }
 
     @Test
-    fun playbackGateIgnoresDuplicateAndUnchangedSamplesAndClosesOnSilentStall() {
+    fun playbackGateIgnoresDuplicateSamplesAndClosesOnExplicitStallSample() {
         val gate = PlaybackGate(requiredAdvanceMs = 2_000, stallTimeoutMs = 5_000)
         assertFalse(gate.update("id", 1_000, sampledAtMs = 0, nowMs = 0, isPlaying = true))
 
@@ -107,8 +109,9 @@ class LyricsSyncTest {
         assertFalse(gate.update("id", 3_000, sampledAtMs = 3_000, nowMs = 3_000, isPlaying = true))
         assertTrue(gate.update("id", 4_000, sampledAtMs = 4_000, nowMs = 4_000, isPlaying = true))
 
-        // Ticker repeats the stale sample; five seconds without progress closes it.
-        assertFalse(gate.update("id", 4_000, sampledAtMs = 4_000, nowMs = 9_000, isPlaying = true))
+        // A newer sample that still reports the same position closes the gate.
+        assertFalse(gate.update("id", 4_000, sampledAtMs = 9_000, nowMs = 9_000, isPlaying = true))
+        assertEquals(PlaybackGateStatus.Stalled, gate.status)
     }
 
     @Test
@@ -128,16 +131,127 @@ class LyricsSyncTest {
     }
 
     @Test
-    fun playbackGateDoesNotReopenFromAnAlreadyStaleProgressSample() {
+    fun playbackGateStaysOpenWhileItsValidMediaSessionAnchorAges() {
         val gate = PlaybackGate(requiredAdvanceMs = 2_000, stallTimeoutMs = 5_000)
         assertFalse(gate.update("id", 0, sampledAtMs = 0, nowMs = 0, isPlaying = true))
         assertFalse(gate.update("id", 1_000, sampledAtMs = 1_000, nowMs = 1_000, isPlaying = true))
         assertFalse(gate.update("id", 2_000, sampledAtMs = 2_000, nowMs = 2_000, isPlaying = true))
         assertTrue(gate.update("id", 3_000, sampledAtMs = 3_000, nowMs = 3_000, isPlaying = true))
 
-        // The sample itself is new, but arrives after the previous progress is stale.
-        assertFalse(gate.update("id", 4_000, sampledAtMs = 3_500, nowMs = 10_000, isPlaying = true))
+        // MediaSession does not refresh lastPositionUpdateTime every playback tick.
+        for (now in 4_000L..15_000L step 1_000L) {
+            assertTrue(gate.update("id", 3_000, sampledAtMs = 3_000, nowMs = now, isPlaying = true))
+        }
+        assertEquals(PlaybackGateStatus.Open, gate.status)
+    }
+
+    private fun openedInterpolatedGate(): PlaybackGate {
+        val gate = PlaybackGate(requiredAdvanceMs = 2_000, stallTimeoutMs = 5_000)
+        gate.update("id", 1_000, sampledAtMs = 0, nowMs = 0, isPlaying = true)
+        gate.update("id", 1_000, sampledAtMs = 0, nowMs = 1_000, isPlaying = true)
+        gate.update("id", 1_000, sampledAtMs = 0, nowMs = 2_000, isPlaying = true)
+        assertTrue(gate.update("id", 1_000, sampledAtMs = 0, nowMs = 3_000, isPlaying = true))
+        return gate
+    }
+
+    @Test
+    fun playbackGateOpensFromInterpolatedAdvanceWithConstantSourceTimestamp() {
+        val gate = PlaybackGate(requiredAdvanceMs = 2_000, stallTimeoutMs = 5_000)
+        assertFalse(gate.update("id", 1_000, sampledAtMs = 0, nowMs = 0, isPlaying = true))
+        assertFalse(gate.update("id", 1_000, sampledAtMs = 0, nowMs = 1_000, isPlaying = true))
+        assertFalse(gate.update("id", 1_000, sampledAtMs = 0, nowMs = 2_000, isPlaying = true))
+        assertTrue(gate.update("id", 1_000, sampledAtMs = 0, nowMs = 3_000, isPlaying = true))
+        assertEquals(PlaybackGateStatus.Open, gate.status)
+    }
+
+    @Test
+    fun playbackGateClosesOnAnInvalidFuturePositionTimestamp() {
+        val gate = openedInterpolatedGate()
+        assertFalse(gate.update("id", 5_000, sampledAtMs = 6_000, nowMs = 5_000, isPlaying = true))
+        assertEquals(PlaybackGateStatus.Stale, gate.status)
         assertFalse(gate.isOpen)
+    }
+
+    @Test
+    fun playbackGateClosesOpenInterpolatedPlaybackOnPause() {
+        val gate = openedInterpolatedGate()
+        assertFalse(gate.update("id", 1_000, sampledAtMs = 0, nowMs = 3_100, isPlaying = false))
+        assertEquals(PlaybackGateStatus.Paused, gate.status)
+        assertFalse(gate.isOpen)
+    }
+
+    @Test
+    fun playbackGateClosesOpenInterpolatedPlaybackOnSeek() {
+        val gate = openedInterpolatedGate()
+        // The raw anchor is 1_000ms, but interpolation expects about 4_100ms now.
+        // A position below the raw anchor is an unambiguous backward seek.
+        assertFalse(gate.update("id", 500, sampledAtMs = 3_100, nowMs = 3_100, isPlaying = true))
+        assertEquals(PlaybackGateStatus.AwaitingProgress, gate.status)
+        assertFalse(gate.isOpen)
+    }
+
+    @Test
+    fun playbackGateDetectsBackwardSeekWhenMediaSessionTimestampRegresses() {
+        val gate = openedInterpolatedGate()
+        assertTrue(gate.update("id", 1_500, sampledAtMs = 500, nowMs = 4_000, isPlaying = true))
+
+        // A fallback timestamp can be replaced by lastPositionUpdateTime; compare
+        // the re-anchored estimate with the prior estimate, not timestamp ordering.
+        assertFalse(gate.update("id", 0, sampledAtMs = 400, nowMs = 4_000, isPlaying = true))
+        assertEquals(PlaybackGateStatus.AwaitingProgress, gate.status)
+        assertFalse(gate.isOpen)
+    }
+
+    @Test
+    fun playbackGateReanchorsSmallTimestampRegressionWithoutFalseStall() {
+        val gate = PlaybackGate(requiredAdvanceMs = 2_000, stallTimeoutMs = 5_000)
+        assertFalse(gate.update("id", 1_000, sampledAtMs = 1_000, nowMs = 1_000, isPlaying = true, playbackSpeed = 0.1f))
+        assertFalse(gate.update("id", 1_000, sampledAtMs = 1_000, nowMs = 1_100, isPlaying = true, playbackSpeed = 0.1f))
+        assertFalse(gate.update("id", 400, sampledAtMs = 900, nowMs = 1_200, isPlaying = true, playbackSpeed = 0.1f))
+        assertEquals(PlaybackGateStatus.AwaitingProgress, gate.status)
+
+        assertFalse(gate.update("id", 400, sampledAtMs = 900, nowMs = 2_200, isPlaying = true, playbackSpeed = 0.1f))
+        assertTrue(gate.update("id", 400, sampledAtMs = 900, nowMs = 3_100, isPlaying = true, playbackSpeed = 0.1f))
+    }
+
+    @Test
+    fun playbackGateValidReanchorClearsExplicitStallAndResumesProgress() {
+        val gate = PlaybackGate(requiredAdvanceMs = 2_000, stallTimeoutMs = 5_000)
+        assertFalse(gate.update("id", 1_000, sampledAtMs = 0, nowMs = 0, isPlaying = true))
+        assertFalse(gate.update("id", 1_000, sampledAtMs = 1_000, nowMs = 1_000, isPlaying = true))
+        assertEquals(PlaybackGateStatus.Stalled, gate.status)
+
+        // Re-anchoring to an older timestamp yields the same effective position.
+        assertFalse(gate.update("id", 800, sampledAtMs = 800, nowMs = 1_100, isPlaying = true))
+        assertEquals(PlaybackGateStatus.AwaitingProgress, gate.status)
+        assertFalse(gate.update("id", 800, sampledAtMs = 800, nowMs = 2_100, isPlaying = true))
+        assertTrue(gate.update("id", 800, sampledAtMs = 800, nowMs = 4_100, isPlaying = true))
+    }
+
+    @Test
+    fun playbackGateBlocksInterpolationAfterSlowFreshSampleUntilPositionAdvancesAgain() {
+        val gate = PlaybackGate(requiredAdvanceMs = 2_000, stallTimeoutMs = 5_000)
+        gate.update("id", 10_000, sampledAtMs = 0, nowMs = 0, isPlaying = true)
+        gate.update("id", 10_000, sampledAtMs = 0, nowMs = 1_000, isPlaying = true)
+        gate.update("id", 10_000, sampledAtMs = 0, nowMs = 2_000, isPlaying = true)
+        assertTrue(gate.update("id", 10_000, sampledAtMs = 0, nowMs = 3_000, isPlaying = true))
+
+        assertFalse(gate.update("id", 10_500, sampledAtMs = 8_000, nowMs = 8_000, isPlaying = true))
+        assertEquals(PlaybackGateStatus.Stalled, gate.status)
+        assertFalse(gate.update("id", 10_500, sampledAtMs = 8_000, nowMs = 8_500, isPlaying = true))
+        assertEquals(PlaybackGateStatus.Stalled, gate.status)
+
+        assertFalse(gate.update("id", 10_600, sampledAtMs = 9_000, nowMs = 9_000, isPlaying = true))
+        assertTrue(gate.update("id", 10_600, sampledAtMs = 9_000, nowMs = 11_000, isPlaying = true))
+    }
+
+    @Test
+    fun playbackGateAccountsForPlaybackSpeedInSeekProtection() {
+        val gate = PlaybackGate(requiredAdvanceMs = 2_000, stallTimeoutMs = 5_000)
+        assertFalse(gate.update("id", 1_000, sampledAtMs = 0, nowMs = 0, isPlaying = true, playbackSpeed = 8f))
+        assertFalse(gate.update("id", 10_000, sampledAtMs = 1_000, nowMs = 1_000, isPlaying = true, playbackSpeed = 8f))
+        assertFalse(gate.update("id", 18_000, sampledAtMs = 2_000, nowMs = 2_000, isPlaying = true, playbackSpeed = 8f))
+        assertTrue(gate.update("id", 26_000, sampledAtMs = 3_000, nowMs = 3_000, isPlaying = true, playbackSpeed = 8f))
     }
 
     @Test

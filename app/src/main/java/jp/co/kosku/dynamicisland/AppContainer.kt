@@ -29,8 +29,11 @@ import jp.co.kosku.dynamicisland.lyrics.provider.LrcLibProvider
 import jp.co.kosku.dynamicisland.lyrics.provider.NetEaseProvider
 import jp.co.kosku.dynamicisland.lyrics.provider.PetitLyricsProvider
 import jp.co.kosku.dynamicisland.lyrics.provider.UrlConnectionHttpClient
+import jp.co.kosku.dynamicisland.lyrics.sync.LyricsDisplayReason
 import jp.co.kosku.dynamicisland.lyrics.sync.LyricsTimeline
+import jp.co.kosku.dynamicisland.lyrics.sync.LyricsVisibilityDiagnostics
 import jp.co.kosku.dynamicisland.lyrics.sync.PlaybackGate
+import jp.co.kosku.dynamicisland.lyrics.sync.PlaybackGateStatus
 import jp.co.kosku.dynamicisland.lyrics.sync.PositionResolver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -68,6 +71,8 @@ class AppContainer(context: Context) {
     val headsUp = MutableStateFlow<AppNotificationItem?>(null)
     val timer = MutableStateFlow<TimerInfo?>(null)
     val gateOpen = MutableStateFlow(false)
+    private val playbackGateStatus = MutableStateFlow(PlaybackGateStatus.Idle)
+    val lyricsDisplayReason = MutableStateFlow(LyricsDisplayReason.NoTrack)
     val overlayRunning = MutableStateFlow(false)
 
     /** Updated by the overlay ticker so lyrics/position stay current. */
@@ -116,17 +121,21 @@ class AppContainer(context: Context) {
             settings.state.collect { rateLimiter.setEnabled(it.rateLimitEnabled) }
         }
 
+        val gateSnapshot = combine(gateOpen, playbackGateStatus) { open, status ->
+            GateSnapshot(open = open, status = status)
+        }
         val mediaBundle = combine(
             media,
             lyrics.state,
-            gateOpen,
+            gateSnapshot,
             mediaActions,
             artwork
         ) { snapshot, lyricState, gate, actions, art ->
             MediaBundle(
                 snapshot = snapshot,
                 lyricState = lyricState,
-                gateOpen = gate,
+                gateOpen = gate.open,
+                gateStatus = gate.status,
                 actions = actions,
                 hasArtwork = art != null
             )
@@ -140,11 +149,19 @@ class AppContainer(context: Context) {
             settings.state
         ) { bundle, timerInfo, notificationItems, alert, settingsState ->
             val snapshot = bundle.snapshot
-            val lyricsForTrack = when (val state = bundle.lyricState) {
-                is LookupState.Found -> state.lyrics.takeIf { state.identity == snapshot?.track?.identityKey }
-                else -> null
-            }
+            val lyricsForTrack = LyricsVisibilityDiagnostics.matchingLyrics(snapshot, bundle.lyricState)
             val timeline = if (settingsState.lyricsEnabled) timelineFor(lyricsForTrack) else null
+            val displayReason = LyricsVisibilityDiagnostics.resolve(
+                lyricsEnabled = settingsState.lyricsEnabled,
+                snapshot = snapshot,
+                lookupState = bundle.lyricState,
+                timeline = timeline,
+                playbackGateOpen = bundle.gateOpen,
+                playbackGateStatus = bundle.gateStatus
+            )
+            if (lyricsDisplayReason.value != displayReason) {
+                lyricsDisplayReason.value = displayReason
+            }
             val input = IslandInput(
                 media = snapshot,
                 mediaActions = bundle.actions.copy(isPlaying = snapshot?.isPlaying ?: false),
@@ -179,13 +196,19 @@ class AppContainer(context: Context) {
     private fun providerPriority(id: String, fallback: Int): Int =
         providerPriorityOrder.indexOf(id).takeIf { it >= 0 } ?: fallback
 
+    @Synchronized
     fun onMediaSnapshot(snapshot: MediaSnapshot?) {
-        media.value = snapshot
+        val now = clock.nowMs()
+        nowElapsedMs.value = now
         if (snapshot == null) {
             artwork.value = null
             gateOpen.value = false
+            playbackGateStatus.value = PlaybackGateStatus.Idle
             playbackGate.reset()
+        } else {
+            updatePlaybackGate(snapshot, now)
         }
+        media.value = snapshot
         tick()
     }
 
@@ -333,23 +356,34 @@ class AppContainer(context: Context) {
     }
 
     /** Called by the overlay ticker; updates interpolation + playback gate. */
+    @Synchronized
     fun tick() {
         val now = clock.nowMs()
         nowElapsedMs.value = now
         val snapshot = media.value
         if (snapshot == null) {
+            playbackGate.reset()
             if (gateOpen.value) gateOpen.value = false
+            if (playbackGateStatus.value != PlaybackGateStatus.Idle) {
+                playbackGateStatus.value = PlaybackGateStatus.Idle
+            }
             return
         }
+        updatePlaybackGate(snapshot, now)
+    }
+
+    private fun updatePlaybackGate(snapshot: MediaSnapshot, now: Long) {
         val open = playbackGate.update(
-            identity = snapshot.track.key,
-            // The gate must observe new OS samples, not our smooth interpolation;
-            // otherwise a stale sample appears to advance forever.
+            identity = snapshot.track.identityKey,
+            // MediaSession timestamps anchor interpolation and need not refresh every tick.
             positionMs = snapshot.positionMs,
             sampledAtMs = snapshot.sampledAtMs,
             nowMs = now,
-            isPlaying = snapshot.isPlaying
+            isPlaying = snapshot.isPlaying,
+            playbackSpeed = snapshot.playbackSpeed
         )
+        val status = playbackGate.status
+        if (playbackGateStatus.value != status) playbackGateStatus.value = status
         if (open != gateOpen.value) gateOpen.value = open
     }
 
@@ -404,10 +438,16 @@ class AppContainer(context: Context) {
         clearNotifications()
     }
 
+    private data class GateSnapshot(
+        val open: Boolean,
+        val status: PlaybackGateStatus
+    )
+
     private data class MediaBundle(
         val snapshot: MediaSnapshot?,
         val lyricState: LookupState,
         val gateOpen: Boolean,
+        val gateStatus: PlaybackGateStatus,
         val actions: MediaActions,
         val hasArtwork: Boolean
     )

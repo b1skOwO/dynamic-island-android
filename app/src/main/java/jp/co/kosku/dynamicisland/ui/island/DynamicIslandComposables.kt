@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -135,10 +136,15 @@ fun DynamicIslandRoot(
 
     var expanded by remember { mutableStateOf(false) }
     var preparingExpansion by remember { mutableStateOf(false) }
+    var preparingCollapse by remember { mutableStateOf(false) }
     var preparedExpandedSize by remember { mutableStateOf(IntSize.Zero) }
+    var preparedCollapsedSize by remember { mutableStateOf(IntSize.Zero) }
     var expandedWindowReady by remember { mutableStateOf(false) }
     var transitionGeneration by remember { mutableStateOf(0) }
     var stableIslandSize by remember { mutableStateOf(IntSize.Zero) }
+    var measuredStableSize by remember { mutableStateOf(IntSize.Zero) }
+    var measuredStableRevision by remember { mutableStateOf(0) }
+    var pendingShrinkSize by remember { mutableStateOf<IntSize?>(null) }
     val latestIslandSize = remember { IslandSizeHolder() }
     val canExpand = primary !is IslandContent.Idle
     val contentTransition = updateTransition(
@@ -150,11 +156,14 @@ fun DynamicIslandRoot(
         if (!canExpand) {
             transitionGeneration++
             preparingExpansion = false
+            preparingCollapse = false
+            expandedWindowReady = false
             expanded = false
         }
     }
 
-    // Measure the expanded endpoint and resize before changing the transition target.
+    // Always measure a fresh expanded endpoint before opening. In particular, never
+    // reuse a size merely because the WindowManager already has the expanded bounds.
     LaunchedEffect(preparingExpansion, preparedExpandedSize, transitionGeneration, canExpand) {
         if (!preparingExpansion || !canExpand ||
             preparedExpandedSize.width <= 0 || preparedExpandedSize.height <= 0
@@ -172,24 +181,101 @@ fun DynamicIslandRoot(
         }
     }
 
+    // The collapsed endpoint can change while expanded; measure it once on collapse,
+    // then animate between two fixed endpoint layouts rather than squeezing content.
+    LaunchedEffect(preparingCollapse, preparedCollapsedSize, transitionGeneration, canExpand) {
+        if (!preparingCollapse || !canExpand ||
+            preparedCollapsedSize.width <= 0 || preparedCollapsedSize.height <= 0
+        ) return@LaunchedEffect
+        val generation = transitionGeneration
+        if (generation == transitionGeneration && preparingCollapse) {
+            expanded = false
+            preparingCollapse = false
+        }
+    }
+
     // Cancellation plus a generation check prevents stale collapse completion from shrinking.
-    LaunchedEffect(transitionGeneration, expanded, preparingExpansion, expandedWindowReady) {
-        if (expanded || preparingExpansion || !expandedWindowReady) return@LaunchedEffect
+    LaunchedEffect(
+        transitionGeneration,
+        expanded,
+        preparingExpansion,
+        preparingCollapse,
+        expandedWindowReady
+    ) {
+        if (expanded || preparingExpansion || preparingCollapse || !expandedWindowReady) {
+            return@LaunchedEffect
+        }
         val generation = transitionGeneration
         snapshotFlow { !contentTransition.currentState && !contentTransition.isRunning }
             .first { it }
         withFrameNanos { }
-        if (generation == transitionGeneration && !expanded && !preparingExpansion) {
-            val size = latestIslandSize.value
-            if (size.width > 0 && size.height > 0) {
-                onResizeWindow(size.width, size.height, "collapse-complete")
-            }
+        if (generation == transitionGeneration && !expanded &&
+            !preparingExpansion && !preparingCollapse
+        ) {
             expandedWindowReady = false
         }
     }
 
-    // Only a newly measured stable endpoint may update bounds. Do not key this on
-    // isRunning: that can apply the previous endpoint before final layout reports its size.
+    // Growth applies immediately. Shrink waits for a quiet interval so lyrics updates
+    // cannot cause repeated overlay resizes.
+    LaunchedEffect(
+        pendingShrinkSize,
+        contentTransition.isRunning,
+        preparingExpansion,
+        preparingCollapse
+    ) {
+        val candidate = pendingShrinkSize ?: return@LaunchedEffect
+        if (contentTransition.isRunning || preparingExpansion || preparingCollapse) {
+            return@LaunchedEffect
+        }
+        delay(SHRINK_DEBOUNCE_MS)
+        if (pendingShrinkSize == candidate && !contentTransition.isRunning &&
+            !preparingExpansion && !preparingCollapse
+        ) {
+            stableIslandSize = candidate
+            pendingShrinkSize = null
+        }
+    }
+
+    // A transition can report its final size before isRunning flips to false.
+    // Re-sample after a frame so the last stable endpoint is never missed.
+    LaunchedEffect(
+        contentTransition.isRunning,
+        expanded,
+        preparingExpansion,
+        preparingCollapse
+    ) {
+        if (contentTransition.isRunning || preparingExpansion || preparingCollapse) {
+            return@LaunchedEffect
+        }
+        withFrameNanos { }
+        if (!contentTransition.isRunning && !preparingExpansion && !preparingCollapse) {
+            measuredStableSize = latestIslandSize.value
+            measuredStableRevision++
+        }
+    }
+
+    LaunchedEffect(measuredStableRevision) {
+        val size = measuredStableSize
+        if (size.width <= 0 || size.height <= 0) return@LaunchedEffect
+        if (expanded) preparedExpandedSize = size else preparedCollapsedSize = size
+
+        if (stableIslandSize.width <= 0 || stableIslandSize.height <= 0) {
+            stableIslandSize = size
+            pendingShrinkSize = null
+        } else {
+            val grownSize = IntSize(
+                maxOf(stableIslandSize.width, size.width),
+                maxOf(stableIslandSize.height, size.height)
+            )
+            if (grownSize != stableIslandSize) stableIslandSize = grownSize
+            pendingShrinkSize = size.takeIf {
+                it.width < stableIslandSize.width || it.height < stableIslandSize.height
+            }
+        }
+    }
+
+    // Only stable sizes update the window; animation frames never call updateViewLayout.
     LaunchedEffect(stableIslandSize) {
         val size = stableIslandSize
         if (size.width > 0 && size.height > 0) {
@@ -200,102 +286,158 @@ fun DynamicIslandRoot(
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
     val panelWidth = (configuration.screenWidthDp.dp - 24.dp).coerceIn(200.dp, 360.dp)
+    val panelWidthPx = with(density) { panelWidth.roundToPx() }
+    val screenHeightPx = with(density) { configuration.screenHeightDp.dp.roundToPx().coerceAtLeast(1) }
+    val islandConstraints = Constraints(
+        minWidth = 0,
+        maxWidth = panelWidthPx,
+        minHeight = 0,
+        maxHeight = screenHeightPx
+    )
     val maxDragPx = with(density) { 56.dp.toPx() }
     val dragX = remember { Animatable(0f) }
     val scope = rememberCoroutineScope()
     val interactionSource = remember { MutableInteractionSource() }
 
     MaterialTheme(colorScheme = IslandColorScheme) {
-        Box(
-            modifier = Modifier,
-            contentAlignment = Alignment.TopCenter
-        ) {
-            Surface(
-                color = IslandBlack,
-                contentColor = TextPrimary,
-                shape = RoundedCornerShape(28.dp),
-                shadowElevation = 0.dp,
-                tonalElevation = 0.dp,
-                modifier = Modifier
-                    .widthIn(max = panelWidth)
-                    .graphicsLayer { translationX = dragX.value }
-                    .onSizeChanged { size ->
-                        latestIslandSize.value = size
-                        if (!contentTransition.isRunning && !preparingExpansion &&
-                            stableIslandSize != size
+        SubcomposeLayout { rootConstraints ->
+            val island = subcompose("visible-island") {
+                Surface(
+                    color = IslandBlack,
+                    contentColor = TextPrimary,
+                    shape = RoundedCornerShape(28.dp),
+                    shadowElevation = 0.dp,
+                    tonalElevation = 0.dp,
+                    modifier = Modifier
+                        .widthIn(max = panelWidth)
+                        .graphicsLayer { translationX = dragX.value }
+                        .onSizeChanged { size ->
+                            latestIslandSize.value = size
+                            if (!contentTransition.isRunning && size.width > 0 && size.height > 0) {
+                                when {
+                                    preparingExpansion && !expanded -> preparedCollapsedSize = size
+                                    preparingCollapse && expanded -> preparedExpandedSize = size
+                                    !preparingExpansion && !preparingCollapse -> {
+                                        measuredStableSize = size
+                                        measuredStableRevision++
+                                    }
+                                }
+                            }
+                        }
+                        .pointerInput(canExpand) {
+                            if (!canExpand) return@pointerInput
+                            detectHorizontalDragGestures(
+                                onDragEnd = {
+                                    scope.launch {
+                                        dragX.animateTo(
+                                            targetValue = 0f,
+                                            animationSpec = spring(dampingRatio = 0.55f, stiffness = 380f)
+                                        )
+                                    }
+                                },
+                                onDragCancel = {
+                                    scope.launch {
+                                        dragX.animateTo(0f, spring(dampingRatio = 0.6f, stiffness = 400f))
+                                    }
+                                }
+                            ) { change, dragAmount ->
+                                change.consume()
+                                val target = (dragX.value + dragAmount).coerceIn(-maxDragPx, maxDragPx)
+                                scope.launch { dragX.snapTo(target) }
+                            }
+                        }
+                        .clickable(
+                            interactionSource = interactionSource,
+                            indication = null,
+                            enabled = canExpand
                         ) {
-                            stableIslandSize = size
-                        }
-                    }
-                    .pointerInput(canExpand) {
-                        if (!canExpand) return@pointerInput
-                        detectHorizontalDragGestures(
-                            onDragEnd = {
-                                scope.launch {
-                                    dragX.animateTo(
-                                        targetValue = 0f,
-                                        animationSpec = spring(dampingRatio = 0.55f, stiffness = 380f)
-                                    )
+                            transitionGeneration++
+                            pendingShrinkSize = null
+                            when {
+                                preparingExpansion -> {
+                                    preparingExpansion = false
+                                    preparedExpandedSize = IntSize.Zero
                                 }
-                            },
-                            onDragCancel = {
-                                scope.launch {
-                                    dragX.animateTo(0f, spring(dampingRatio = 0.6f, stiffness = 400f))
+                                preparingCollapse -> {
+                                    preparingCollapse = false
+                                    preparedCollapsedSize = IntSize.Zero
+                                }
+                                expanded -> {
+                                    preparedCollapsedSize = IntSize.Zero
+                                    preparingCollapse = true
+                                }
+                                canExpand -> {
+                                    expandedWindowReady = false
+                                    preparedExpandedSize = IntSize.Zero
+                                    preparingExpansion = true
                                 }
                             }
-                        ) { change, dragAmount ->
-                            change.consume()
-                            val target = (dragX.value + dragAmount).coerceIn(-maxDragPx, maxDragPx)
-                            scope.launch { dragX.snapTo(target) }
                         }
-                    }
-                    .clickable(
-                        interactionSource = interactionSource,
-                        indication = null,
-                        enabled = canExpand
-                    ) {
-                        transitionGeneration++
-                        when {
-                            expanded -> expanded = false
-                            preparingExpansion -> {
-                                preparingExpansion = false
-                                preparedExpandedSize = IntSize.Zero
-                            }
-                            expandedWindowReady -> expanded = true
-                            canExpand -> {
-                                preparedExpandedSize = IntSize.Zero
-                                preparingExpansion = true
+                ) {
+                    contentTransition.AnimatedContent(
+                        transitionSpec = {
+                            fadeIn(tween(120, delayMillis = 20)) togetherWith fadeOut(tween(90)) using
+                                SizeTransform(clip = true) { _, _ ->
+                                    spring(dampingRatio = 0.8f, stiffness = 280f)
+                                }
+                        },
+                        contentAlignment = Alignment.TopCenter
+                    ) { isExpanded ->
+                        val endpointSize = when {
+                            !contentTransition.isRunning -> IntSize.Zero
+                            isExpanded -> preparedExpandedSize
+                            else -> preparedCollapsedSize
+                        }
+                        val pinModifier = if (endpointSize.width > 0 && endpointSize.height > 0) {
+                            Modifier.requiredSize(
+                                width = with(density) { endpointSize.width.toDp() },
+                                height = with(density) { endpointSize.height.toDp() }
+                            )
+                        } else Modifier
+                        Box(modifier = pinModifier, contentAlignment = Alignment.TopCenter) {
+                            if (isExpanded) {
+                                ExpandedContent(container, state, artwork, settings, panelWidth)
+                            } else {
+                                CollapsedContent(container, state, artwork, settings)
                             }
                         }
-                    }
-            ) {
-                contentTransition.AnimatedContent(
-                    transitionSpec = {
-                        fadeIn(tween(120, delayMillis = 20)) togetherWith fadeOut(tween(90)) using
-                            SizeTransform(clip = false) { _, _ ->
-                                spring(dampingRatio = 0.8f, stiffness = 280f)
-                            }
-                    },
-                    contentAlignment = Alignment.TopCenter
-                ) { isExpanded ->
-                    if (isExpanded) {
-                        ExpandedContent(container, state, artwork, settings, panelWidth)
-                    } else {
-                        CollapsedContent(container, state, artwork, settings)
                     }
                 }
-            }
+            }.single().measure(islandConstraints)
 
-            if (preparingExpansion) {
-                ExpandedContentPremeasure(
-                    container = container,
-                    state = state,
-                    artwork = artwork,
-                    settings = settings,
-                    width = panelWidth,
-                    maxHeight = configuration.screenHeightDp.dp,
-                    onMeasured = { preparedExpandedSize = it }
-                )
+            val expandedPremeasure = if (preparingExpansion) {
+                subcompose("expanded-endpoint-premeasure") {
+                    ExpandedContentPremeasure(
+                        container = container,
+                        state = state,
+                        artwork = artwork,
+                        settings = settings,
+                        width = panelWidth,
+                        maxHeight = configuration.screenHeightDp.dp,
+                        onMeasured = { preparedExpandedSize = it }
+                    )
+                }.single().measure(islandConstraints)
+            } else null
+            val collapsedPremeasure = if (preparingCollapse) {
+                subcompose("collapsed-endpoint-premeasure") {
+                    CollapsedContentPremeasure(
+                        container = container,
+                        state = state,
+                        artwork = artwork,
+                        settings = settings,
+                        maxWidth = panelWidth,
+                        maxHeight = configuration.screenHeightDp.dp,
+                        onMeasured = { preparedCollapsedSize = it }
+                    )
+                }.single().measure(islandConstraints)
+            } else null
+
+            val rootWidth = island.width.coerceIn(rootConstraints.minWidth, rootConstraints.maxWidth)
+            val rootHeight = island.height.coerceIn(rootConstraints.minHeight, rootConstraints.maxHeight)
+            layout(rootWidth, rootHeight) {
+                island.placeRelative((rootWidth - island.width) / 2, 0)
+                expandedPremeasure?.place(0, 0)
+                collapsedPremeasure?.place(0, 0)
             }
         }
     }
@@ -303,7 +445,10 @@ fun DynamicIslandRoot(
 
 private class IslandSizeHolder(var value: IntSize = IntSize.Zero)
 
-/** Measures expanded content without allowing the parent overlay to grow. */
+/** Debounce only size reductions; growth restores the visible content immediately. */
+private const val SHRINK_DEBOUNCE_MS = 150L
+
+/** Measures expanded content with finite bounds without resizing the parent window. */
 @Composable
 private fun ExpandedContentPremeasure(
     container: AppContainer,
@@ -331,12 +476,49 @@ private fun ExpandedContentPremeasure(
                 minWidth = widthPx,
                 maxWidth = widthPx,
                 minHeight = 0,
-                maxHeight = maxHeightPx
+                maxHeight = maxHeightPx.coerceAtLeast(1)
             )
         )
         layout(constraints.minWidth, constraints.minHeight) {
             // The premeasured subtree remains completely outside the current window bounds.
             expanded.place(-expanded.width, 0)
+        }
+    }
+}
+
+/** Composes a collapsed duplicate only during the one-shot collapse preparation. */
+@Composable
+private fun CollapsedContentPremeasure(
+    container: AppContainer,
+    state: IslandUiState,
+    artwork: ImageBitmap?,
+    settings: IslandSettingsState,
+    maxWidth: Dp,
+    maxHeight: Dp,
+    onMeasured: (IntSize) -> Unit
+) {
+    val density = LocalDensity.current
+    val maxWidthPx = with(density) { maxWidth.roundToPx() }
+    val maxHeightPx = with(density) { maxHeight.roundToPx() }
+    SubcomposeLayout { constraints ->
+        val collapsed = subcompose("collapsed-content-premeasure") {
+            Box(
+                Modifier
+                    .graphicsLayer { alpha = 0f }
+                    .onSizeChanged(onMeasured)
+            ) {
+                CollapsedContent(container, state, artwork, settings)
+            }
+        }.single().measure(
+            Constraints(
+                minWidth = 0,
+                maxWidth = maxWidthPx,
+                minHeight = 0,
+                maxHeight = maxHeightPx.coerceAtLeast(1)
+            )
+        )
+        layout(constraints.minWidth, constraints.minHeight) {
+            collapsed.place(-collapsed.width, 0)
         }
     }
 }

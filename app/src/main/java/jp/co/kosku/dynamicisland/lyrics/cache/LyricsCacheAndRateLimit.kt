@@ -3,6 +3,7 @@ package jp.co.kosku.dynamicisland.lyrics.cache
 import jp.co.kosku.dynamicisland.core.time.MonotonicClock
 import jp.co.kosku.dynamicisland.core.time.SystemMonotonicClock
 import jp.co.kosku.dynamicisland.lyrics.model.FetchResult
+import kotlin.math.ceil
 
 /**
  * Bounded LRU cache keyed by provider and canonical track identity.
@@ -12,7 +13,8 @@ class LyricsCache(
     maxEntries: Int = DEFAULT_MAX_ENTRIES,
     private val clock: MonotonicClock = SystemMonotonicClock,
     private val missTtlMs: Long = DEFAULT_MISS_TTL_MS,
-    private val plainTtlMs: Long = DEFAULT_PLAIN_TTL_MS
+    private val plainTtlMs: Long = DEFAULT_PLAIN_TTL_MS,
+    private val rateLimitedTtlMs: Long = DEFAULT_RATE_LIMITED_TTL_MS
 ) {
     private data class Entry(val result: FetchResult, val expiresAtMs: Long?)
 
@@ -37,7 +39,7 @@ class LyricsCache(
         val now = clock.nowMs()
         val ttl = when (result) {
             is FetchResult.Found -> if (result.lyrics.isSynced) null else plainTtlMs
-            is FetchResult.Miss -> missTtlMs
+            is FetchResult.Miss -> if (result.reason == RATE_LIMITED_REASON) rateLimitedTtlMs else missTtlMs
             is FetchResult.Failed -> return
         }
         val expiry = ttl?.let { now + it.coerceAtLeast(0L) }
@@ -60,6 +62,8 @@ class LyricsCache(
         const val DEFAULT_MAX_ENTRIES = 256
         const val DEFAULT_MISS_TTL_MS = 10 * 60_000L
         const val DEFAULT_PLAIN_TTL_MS = 10 * 60_000L
+        const val DEFAULT_RATE_LIMITED_TTL_MS = 30_000L
+        const val RATE_LIMITED_REASON = "RateLimited"
     }
 }
 
@@ -114,6 +118,37 @@ class ProviderRateLimiter(
         return true
     }
 
+    /**
+     * Returns the earliest monotonic time at which [providerId] can be acquired.
+     * This is observational only: it does not refill or consume the token bucket.
+     */
+    @Synchronized
+    fun nextAvailableAtMs(providerId: String): Long {
+        val now = clock.nowMs()
+        var availableAt = maxOf(now, blockedUntilMs[providerId] ?: now)
+
+        val minimumIntervalMs = minimumIntervalsMs[providerId] ?: 0L
+        val lastAcquiredAtMs = lastHardAcquiredAtMs[providerId]
+        if (minimumIntervalMs > 0L && lastAcquiredAtMs != null) {
+            availableAt = maxOf(availableAt, saturatedAdd(lastAcquiredAtMs, minimumIntervalMs))
+        }
+
+        if (enabledState) {
+            val bucket = buckets[providerId]
+            val tokens = if (bucket == null) burst else {
+                val elapsedMs = (now - bucket.lastRefillMs).coerceAtLeast(0L)
+                (bucket.tokens + elapsedMs / 1000.0 * refillPerSecond).coerceAtMost(burst)
+            }
+            if (tokens < 1.0) {
+                if (burst < 1.0 || refillPerSecond <= 0.0) return Long.MAX_VALUE
+                val waitMs = ceil((1.0 - tokens) / refillPerSecond * 1_000.0)
+                    .toLong().coerceAtLeast(1L)
+                availableAt = maxOf(availableAt, saturatedAdd(now, waitMs))
+            }
+        }
+        return availableAt
+    }
+
     /** Applies a non-bypassable spacing floor, even when the user disables the token bucket. */
     @Synchronized
     fun setMinimumIntervalMs(providerId: String, intervalMs: Long) {
@@ -144,4 +179,7 @@ class ProviderRateLimiter(
         lastHardAcquiredAtMs.clear()
         blockedUntilMs.clear()
     }
+
+    private fun saturatedAdd(value: Long, increment: Long): Long =
+        if (increment > 0L && value > Long.MAX_VALUE - increment) Long.MAX_VALUE else value + increment
 }

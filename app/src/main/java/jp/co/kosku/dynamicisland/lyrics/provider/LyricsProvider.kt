@@ -235,12 +235,15 @@ class LrcLibProvider(
             for (index in 0 until array.length()) {
                 val item = array.optJSONObject(index) ?: continue
                 val title = jsonString(item, "trackName") ?: jsonString(item, "track_name") ?: continue
-                val artist = jsonString(item, "artistName") ?: jsonString(item, "artist_name") ?: continue
-                if (!matchesIdentity(track.title, title) || !matchesIdentity(track.artist, artist)) continue
+                val artist = jsonString(item, "artistName") ?: jsonString(item, "artist_name").orEmpty()
+                val titleSimilarity = identitySimilarity(track.title, title)
+                if (titleSimilarity < MIN_TITLE_SIMILARITY) continue
+                val artistSimilarity = identitySimilarity(track.artist, artist)
                 val result = parseCandidate(item, fallbackDurationMs = null) as? FetchResult.Found ?: continue
+                val metadataPenalty = ((1.0 - titleSimilarity) * 8.0 + (1.0 - artistSimilarity) * 6.0).toInt()
                 parsed += LyricsCandidate(
                     providerId = "$id-$index",
-                    priority = priority,
+                    priority = (priority + metadataPenalty).coerceIn(0, 10),
                     lyrics = result.lyrics,
                     durationMs = result.durationMs
                 ) to result
@@ -290,12 +293,14 @@ class LrcLibProvider(
         else -> json.optString(key).takeUnless { it == "null" }
     }
 
-    private fun matchesIdentity(expected: String, candidate: String): Boolean {
+    private fun identitySimilarity(expected: String, candidate: String): Double {
         val left = LyricsTrack.normalizeMusicIdentity(expected).take(256)
         val right = LyricsTrack.normalizeMusicIdentity(candidate).take(256)
-        if (left.isEmpty() || right.isEmpty()) return false
-        if (left == right) return true
-        if (minOf(left.length, right.length) >= 3 && (left.contains(right) || right.contains(left))) return true
+        if (left.isEmpty() || right.isEmpty()) return 0.0
+        if (left == right) return 1.0
+        if (minOf(left.length, right.length) >= 3 && (left.contains(right) || right.contains(left))) {
+            return minOf(left.length, right.length).toDouble() / maxOf(left.length, right.length)
+        }
         val maxLength = maxOf(left.length, right.length)
         var previous = IntArray(right.length + 1) { it }
         var current = IntArray(right.length + 1)
@@ -309,8 +314,7 @@ class LrcLibProvider(
             previous = current
             current = swap
         }
-        val similarity = 1.0 - previous[right.length].toDouble() / maxLength.toDouble()
-        return similarity >= MIN_IDENTITY_SIMILARITY
+        return 1.0 - previous[right.length].toDouble() / maxLength.toDouble()
     }
 
     private fun parseRetryAfter(headers: Map<String, String>): Long? {
@@ -350,7 +354,7 @@ class LrcLibProvider(
 
     companion object {
         const val REQUEST_SPACING_MS = 250L
-        const val MIN_IDENTITY_SIMILARITY = 0.82
+        const val MIN_TITLE_SIMILARITY = 0.62
     }
 }
 

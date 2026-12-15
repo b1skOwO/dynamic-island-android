@@ -12,7 +12,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** Parallel provider search with a bounded deadline and a grace window after first success. */
+/** Parallel provider search with a bounded deadline and a grace window after the first synced result. */
 class LyricsLookupRace(
     private val deadlineMs: Long = DEFAULT_DEADLINE_MS,
     private val graceAfterFirstFoundMs: Long = DEFAULT_GRACE_MS,
@@ -43,7 +43,7 @@ class LyricsLookupRace(
             }
         }
         val collected = mutableListOf<FetchResult>()
-        var firstFoundAtMs: Long? = null
+        var firstSyncedFoundAtMs: Long? = null
         var deadlineHit = false
         var graceExpired = false
         val startedAt = clock.nowMs()
@@ -51,19 +51,21 @@ class LyricsLookupRace(
         while (collected.size < attempts.size) {
             val now = clock.nowMs()
             if (now >= deadlineAt) { deadlineHit = true; break }
-            val waitUntil = firstFoundAtMs?.let { minOf(deadlineAt, it + graceAfterFirstFoundMs) } ?: deadlineAt
+            val waitUntil = firstSyncedFoundAtMs?.let { minOf(deadlineAt, it + graceAfterFirstFoundMs) } ?: deadlineAt
             val remaining = waitUntil - now
             if (remaining <= 0L) {
-                if (firstFoundAtMs != null) graceExpired = true else deadlineHit = true
+                if (firstSyncedFoundAtMs != null) graceExpired = true else deadlineHit = true
                 break
             }
             val result = withTimeoutOrNull(remaining) { channel.receive() }
             if (result == null) {
-                if (firstFoundAtMs != null) graceExpired = true else deadlineHit = true
+                if (firstSyncedFoundAtMs != null) graceExpired = true else deadlineHit = true
                 break
             }
             collected += result
-            if (result is FetchResult.Found && firstFoundAtMs == null) firstFoundAtMs = clock.nowMs()
+            if (result is FetchResult.Found && result.lyrics.isSynced && firstSyncedFoundAtMs == null) {
+                firstSyncedFoundAtMs = clock.nowMs()
+            }
         }
         jobs.forEach { it.cancel() }
         channel.close()

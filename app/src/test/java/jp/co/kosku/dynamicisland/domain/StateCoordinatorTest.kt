@@ -4,6 +4,15 @@ import jp.co.kosku.dynamicisland.domain.model.AppNotificationItem
 import jp.co.kosku.dynamicisland.domain.model.IslandContent
 import jp.co.kosku.dynamicisland.domain.model.TimerInfo
 import jp.co.kosku.dynamicisland.lyrics.model.MediaSnapshot
+import jp.co.kosku.dynamicisland.lyrics.model.LookupState
+import jp.co.kosku.dynamicisland.lyrics.model.Lyrics
+import jp.co.kosku.dynamicisland.lyrics.model.LyricsUiState
+import jp.co.kosku.dynamicisland.lyrics.model.SyncedLine
+import jp.co.kosku.dynamicisland.lyrics.model.identityKey
+import jp.co.kosku.dynamicisland.lyrics.sync.LyricsDisplayReason
+import jp.co.kosku.dynamicisland.lyrics.sync.LyricsTimeline
+import jp.co.kosku.dynamicisland.lyrics.sync.LyricsVisibilityDiagnostics
+import jp.co.kosku.dynamicisland.lyrics.sync.PlaybackGateStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -104,5 +113,36 @@ class StateCoordinatorTest {
         assertTrue(primary != null)
         assertFalse(primary!!.sourceOnly)
         assertEquals(source.key, primary.headsUpAlert?.key)
+    }
+
+    @Test
+    fun matchingSyncedFoundReachesActiveWhenAllGatesPass() {
+        val snapshot = media(isPlaying = true).copy(positionMs = 1_000L, sampledAtMs = 0L)
+        val lyrics = Lyrics(syncedLines = listOf(SyncedLine(0L, 10_000L, "Hello")))
+        val found = LookupState.Found(snapshot.track.identityKey, lyrics)
+        val matching = LyricsVisibilityDiagnostics.matchingLyrics(snapshot, found)
+        val timeline = LyricsTimeline.from(matching!!)
+        val reason = LyricsVisibilityDiagnostics.resolve(
+            lyricsEnabled = true,
+            snapshot = snapshot,
+            lookupState = found,
+            timeline = timeline,
+            playbackGateOpen = true,
+            playbackGateStatus = PlaybackGateStatus.Open
+        )
+
+        assertEquals(LyricsDisplayReason.Visible, reason)
+        val state = StateCoordinator.resolve(
+            IslandInput(
+                media = snapshot,
+                lyrics = matching,
+                timeline = timeline,
+                playbackGateOpen = true,
+                nowElapsedMs = 2_000L
+            )
+        )
+        val media = state.primary as IslandContent.Media
+        val active = media.lyricsUiState as LyricsUiState.Active
+        assertEquals("Hello", active.currentLine?.text)
     }
 }

@@ -453,8 +453,8 @@ class IslandNotificationService : NotificationListenerService() {
             ?: metadata?.getString(MediaMetadata.METADATA_KEY_DISPLAY_DESCRIPTION)
             ?: ""
         val durationMs = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
-        val isPlaying = state?.state == PlaybackState.STATE_PLAYING ||
-            state?.state == PlaybackState.STATE_BUFFERING
+        // Buffering is an active session, but it is not forward audio progress.
+        val isPlaying = state?.state == PlaybackState.STATE_PLAYING
         val nowElapsed = SystemClock.elapsedRealtime()
         val lastUpdate = state?.lastPositionUpdateTime ?: 0L
         // When playing, lastPositionUpdateTime is the elapsedRealtime at which

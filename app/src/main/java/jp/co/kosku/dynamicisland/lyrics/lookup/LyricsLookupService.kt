@@ -1,6 +1,7 @@
 package jp.co.kosku.dynamicisland.lyrics.lookup
 
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import jp.co.kosku.dynamicisland.core.time.MonotonicClock
 import jp.co.kosku.dynamicisland.lyrics.cache.LyricsCache
 import jp.co.kosku.dynamicisland.lyrics.cache.ProviderRateLimiter
@@ -114,66 +115,103 @@ class LyricsLookupService(
     }
 
     private suspend fun performLookup(track: LyricsTrack, identity: String, myGeneration: Long) {
-        if (!isCurrent(identity, myGeneration)) return
+        while (isCurrent(identity, myGeneration)) {
+            val retryAtMs = performLookupRound(track, identity, myGeneration) ?: return
+            if (retryAtMs == Long.MAX_VALUE) return
+            val waitMs = (retryAtMs - clock.nowMs()).coerceAtLeast(1L)
+            delay(waitMs)
+            if (!isCurrent(identity, myGeneration)) return
+        }
+    }
+
+    /** Performs one provider round and returns a same-job retry deadline when throttled. */
+    private suspend fun performLookupRound(
+        track: LyricsTrack,
+        identity: String,
+        myGeneration: Long
+    ): Long? {
+        if (!isCurrent(identity, myGeneration)) return null
         val lookupStartedAtMs = clock.nowMs()
         lastAttemptAtMs = lookupStartedAtMs
         val cached = providers.associate { it.id to cache.get(it.id, identity) }
         val cachedSynced = cached.values.filterIsInstance<FetchResult.Found>().firstOrNull { it.lyrics.isSynced }
         if (cachedSynced != null) {
             publishIfCurrent(identity, myGeneration) { LookupState.Found(identity, cachedSynced.lyrics) }
-            return
+            return null
         }
         val cachedPlain = cached.values.filterIsInstance<FetchResult.Found>().firstOrNull { !it.lyrics.isSynced }
         if (cachedPlain != null) {
             // Visible as a provisional result; it does not prevent a fresh synchronized lookup.
             publishIfCurrent(identity, myGeneration) { LookupState.Found(identity, cachedPlain.lyrics) }
         }
-        if (providers.isNotEmpty() && cached.size == providers.size && cached.values.all { it is FetchResult.Miss }) {
-            publishIfCurrent(identity, myGeneration) { LookupState.NotFound(identity) }
-            return
-        }
 
         val attempts = mutableListOf<LyricsLookupRace.Attempt>()
         var rateLimited = 0
+        val retryAtMs = AtomicLong(Long.MAX_VALUE)
+        fun noteRateLimit(providerId: String) {
+            val availableAt = rateLimiter.nextAvailableAtMs(providerId)
+            retryAtMs.updateAndGet { current -> minOf(current, availableAt) }
+        }
         for (provider in providers) {
             val existing = cached[provider.id]
-            if (existing is FetchResult.Miss) continue
+            if (existing is FetchResult.Miss) {
+                val retryingRateLimitedMiss = existing.reason == LyricsCache.RATE_LIMITED_REASON &&
+                    clock.nowMs() >= rateLimiter.nextAvailableAtMs(provider.id)
+                if (cachedPlain == null && !retryingRateLimitedMiss) {
+                    if (existing.reason == LyricsCache.RATE_LIMITED_REASON) noteRateLimit(provider.id)
+                    continue
+                }
+            }
             if (existing is FetchResult.Found && existing.lyrics.isSynced) continue
             if ((identity to provider.id) in exhaustedRetryKeys) continue
-            if (!rateLimiter.tryAcquire(provider.id)) { rateLimited++; continue }
+            if (!rateLimiter.tryAcquire(provider.id)) {
+                rateLimited++
+                noteRateLimit(provider.id)
+                continue
+            }
             attempts += LyricsLookupRace.Attempt(provider.id, provider.priority, track.durationMs) {
                 var result = fetchWithTimeout(provider, track)
                 val retryKey = identity to provider.id
                 RETRY_DELAYS_MS.forEach { retryDelay ->
-                    if (result !is FetchResult.Failed) return@Attempt result
+                    if (result !is FetchResult.Failed || result.error == LOCAL_RETRY_RATE_LIMITED) return@Attempt result
                     delay(retryDelay)
                     if (!rateLimiter.tryAcquire(provider.id)) {
-                        exhaustedRetryKeys.add(retryKey)
-                        return@Attempt FetchResult.Failed(provider.id, "RetryRateLimited")
+                        noteRateLimit(provider.id)
+                        return@Attempt FetchResult.Failed(provider.id, LOCAL_RETRY_RATE_LIMITED)
                     }
                     result = fetchWithTimeout(provider, track)
                 }
-                if (result is FetchResult.Failed) exhaustedRetryKeys.add(retryKey)
+                if (result is FetchResult.Failed && result.error != LOCAL_RETRY_RATE_LIMITED) exhaustedRetryKeys.add(retryKey)
                 else exhaustedRetryKeys.remove(retryKey)
                 result
             }
         }
         if (attempts.isEmpty()) {
-            if (rateLimited > 0) publishIfCurrent(identity, myGeneration) {
-                LookupState.Failed(identity, "RateLimited($rateLimited)")
+            val retryAt = retryAtMs.get()
+            if (retryAt != Long.MAX_VALUE) {
+                if (cachedPlain == null) publishIfCurrent(identity, myGeneration) {
+                    LookupState.Searching(identity, myGeneration)
+                }
+                return retryAt
             }
-            else if (cachedPlain == null) publishIfCurrent(identity, myGeneration) { LookupState.NotFound(identity) }
-            return
+            if (rateLimited > 0 && cachedPlain == null) publishIfCurrent(identity, myGeneration) {
+                LookupState.Failed(identity, "RateLimited($rateLimited)")
+            } else if (cachedPlain == null) {
+                publishIfCurrent(identity, myGeneration) { LookupState.NotFound(identity) }
+            }
+            return null
         }
 
-        publishIfCurrent(identity, myGeneration) { LookupState.Searching(identity, myGeneration) }
+        if (cachedPlain == null) {
+            publishIfCurrent(identity, myGeneration) { LookupState.Searching(identity, myGeneration) }
+        }
         val outcome = try {
             race.run(track, attempts, clock)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
             publishIfCurrent(identity, myGeneration) { LookupState.Failed(identity, error.message ?: "RaceFailure") }
-            return
+            return null
         }
         outcome.results.forEach { result ->
             when (result) {
@@ -181,22 +219,29 @@ class LyricsLookupService(
                     val providerId = providerIdOf(result)
                     cache.put(providerId, identity, result)
                     exhaustedRetryKeys.remove(identity to providerId)
-                    if (result is FetchResult.Miss) {
-                        result.retryAfterMs?.let { rateLimiter.blockFor(providerId, it) }
+                    if (result is FetchResult.Miss && result.reason == LyricsCache.RATE_LIMITED_REASON) {
+                        rateLimiter.blockFor(
+                            providerId,
+                            (result.retryAfterMs ?: DEFAULT_RATE_LIMITED_RETRY_MS).coerceAtLeast(1L)
+                        )
+                        noteRateLimit(providerId)
                     }
                 }
                 is FetchResult.Failed -> Unit
             }
         }
-        if (!isCurrent(identity, myGeneration)) return
+        if (!isCurrent(identity, myGeneration)) return null
         recordDiagnostic(track, outcome.results, (clock.nowMs() - lookupStartedAtMs).coerceAtLeast(0L))
         val best = outcome.best
         _state.value = when {
             best != null -> LookupState.Found(identity, best.lyrics)
+            cachedPlain != null -> LookupState.Found(identity, cachedPlain.lyrics)
+            retryAtMs.get() != Long.MAX_VALUE -> LookupState.Searching(identity, myGeneration)
             outcome.results.isNotEmpty() && outcome.results.all { it is FetchResult.Failed } ->
                 LookupState.Failed(identity, "AllProvidersFailed")
             else -> LookupState.NotFound(identity)
         }
+        return if (best?.lyrics?.isSynced == true) null else retryAtMs.get().takeIf { it != Long.MAX_VALUE }
     }
 
     private suspend fun fetchWithTimeout(provider: LyricsProvider, track: LyricsTrack): FetchResult {
@@ -243,7 +288,8 @@ class LyricsLookupService(
             val details = results.joinToString(" / ") { result ->
                 val name = providerIdOf(result)
                 val status = when (result) {
-                    is FetchResult.Found -> "found"
+                    is FetchResult.Found ->
+                        if (result.lyrics.isSynced) "found:synced" else "found:plain"
                     is FetchResult.Miss -> "miss:${result.reason}"
                     is FetchResult.Failed -> "failed:${result.error.take(48)}"
                 }
@@ -296,6 +342,8 @@ class LyricsLookupService(
         const val MAX_DIAGNOSTICS = 20
         const val PETITLYRICS_EMPTY_RESPONSE_THRESHOLD = 3
         const val PETITLYRICS_PROVIDER_ID = "petitlyrics"
+        const val DEFAULT_RATE_LIMITED_RETRY_MS = 30_000L
+        private const val LOCAL_RETRY_RATE_LIMITED = "RetryRateLimited"
         private val SYNTHETIC_RACE_FAILURES = setOf("Deadline", "GraceExpired", "Cancelled")
         val RETRY_DELAYS_MS = longArrayOf(500L)
     }
