@@ -12,6 +12,7 @@ import jp.co.kosku.dynamicisland.lyrics.ranking.LyricsCandidate
 import jp.co.kosku.dynamicisland.lyrics.ranking.LyricsRanker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -67,30 +68,55 @@ class UrlConnectionHttpClient(
         url: String,
         headers: Map<String, String>,
         body: ByteArray?
-    ): HttpResponse = withContext(Dispatchers.IO) {
-        val connection = URL(url).openConnection() as HttpURLConnection
-        try {
-            connection.requestMethod = method
-            connection.connectTimeout = connectTimeoutMs
-            connection.readTimeout = readTimeoutMs
-            connection.setRequestProperty("User-Agent", userAgent)
-            connection.setRequestProperty("Accept", "application/json")
-            if (body != null) {
-                connection.doOutput = true
-                connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-            }
-            headers.forEach { (key, value) -> connection.setRequestProperty(key, value) }
-            if (body != null) connection.outputStream.use { it.write(body) }
-
-            val status = connection.responseCode
-            val stream = if (status in 200..299) connection.inputStream else connection.errorStream
-            val responseHeaders = connection.headerFields.entries.mapNotNull { (key, values) ->
-                key?.let { it to values.orEmpty().joinToString(",") }
-            }.toMap()
-            HttpResponse(status, stream?.use(::readLimited).orEmpty(), responseHeaders)
-        } finally {
-            connection.disconnect()
+    ): HttpResponse {
+        val connection = withContext(Dispatchers.IO) {
+            URL(url).openConnection() as HttpURLConnection
         }
+        return try {
+            withContext(Dispatchers.IO) {
+                // Blocking socket reads cannot observe coroutine cancellation by
+                // themselves. Disconnecting when this job is cancelled releases the
+                // worker and makes provider timeouts / race deadlines effective.
+                val cancellationHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) {
+                        try { connection.disconnect() } catch (_: Exception) { }
+                    }
+                }
+                try {
+                    performRequest(connection, method, headers, body)
+                } finally {
+                    cancellationHandle?.dispose()
+                }
+            }
+        } finally {
+            try { connection.disconnect() } catch (_: Exception) { }
+        }
+    }
+
+    private fun performRequest(
+        connection: HttpURLConnection,
+        method: String,
+        headers: Map<String, String>,
+        body: ByteArray?
+    ): HttpResponse {
+        connection.requestMethod = method
+        connection.connectTimeout = connectTimeoutMs
+        connection.readTimeout = readTimeoutMs
+        connection.setRequestProperty("User-Agent", userAgent)
+        connection.setRequestProperty("Accept", "application/json")
+        if (body != null) {
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+        }
+        headers.forEach { (key, value) -> connection.setRequestProperty(key, value) }
+        if (body != null) connection.outputStream.use { it.write(body) }
+
+        val status = connection.responseCode
+        val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+        val responseHeaders = connection.headerFields.entries.mapNotNull { (key, values) ->
+            key?.let { it to values.orEmpty().joinToString(",") }
+        }.toMap()
+        return HttpResponse(status, stream?.use(::readLimited).orEmpty(), responseHeaders)
     }
 
     private fun encodeForm(form: Map<String, String>): ByteArray = form.entries.joinToString("&") { (key, value) ->
@@ -105,7 +131,9 @@ class UrlConnectionHttpClient(
             val read = stream.read(buffer)
             if (read <= 0) break
             total += read
-            if (total > MAX_BODY_BYTES) break
+            if (total > MAX_BODY_BYTES) {
+                throw java.io.IOException("ResponseTooLarge")
+            }
             out.write(buffer, 0, read)
         }
         return out.toString(Charsets.UTF_8.name())

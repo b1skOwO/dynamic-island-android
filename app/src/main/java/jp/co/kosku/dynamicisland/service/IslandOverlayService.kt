@@ -66,6 +66,7 @@ class IslandOverlayService : Service() {
     private var selectedAppMonitorJob: Job? = null
     private var usageStatsMonitor: UsageStatsForegroundAppMonitor? = null
     private var hiddenBySelectedApp = false
+    private var contentTransitioning = false
 
     override fun onCreate() {
         super.onCreate()
@@ -140,9 +141,16 @@ class IslandOverlayService : Service() {
             setViewTreeViewModelStoreOwner(owner)
             setViewTreeSavedStateRegistryOwner(owner)
             setContent {
-                DynamicIslandRoot(container) { widthPx, heightPx, reason ->
-                    resizeOverlayWindow(widthPx, heightPx, reason)
-                }
+                DynamicIslandRoot(
+                    container = container,
+                    onResizeWindow = { widthPx, heightPx, reason ->
+                        resizeOverlayWindow(widthPx, heightPx, reason)
+                    },
+                    onTransitioningChange = { transitioning ->
+                        contentTransitioning = transitioning
+                        refreshTouchability()
+                    }
+                )
             }
         }
         val params = buildLayoutParams()
@@ -191,8 +199,8 @@ class IslandOverlayService : Service() {
     private fun startStateCollector() {
         stateJob?.cancel()
         stateJob = serviceScope.launch {
-            container.islandState.collect { state ->
-                applyTouchability(!hiddenBySelectedApp && state.primary !is IslandContent.Idle)
+            container.islandState.collect {
+                refreshTouchability()
             }
         }
     }
@@ -239,10 +247,20 @@ class IslandOverlayService : Service() {
     private fun applySelectedAppHidden(hidden: Boolean) {
         if (hiddenBySelectedApp == hidden) return
         hiddenBySelectedApp = hidden
+        // Pause Compose (animations/frame callbacks) while the overlay is hidden for a
+        // selected foreground app. Coroutine effects that use delay continue updating
+        // PlaybackGate/timer state; recomposition resumes as soon as the overlay returns.
+        if (hidden) lifecycleOwner?.pause() else lifecycleOwner?.resume()
         val view = composeView ?: return
         if (!view.isAttachedToWindow) return
         view.visibility = if (hidden) View.GONE else View.VISIBLE
-        val interactive = !hidden && container.islandState.value.primary !is IslandContent.Idle
+        refreshTouchability()
+    }
+
+    private fun refreshTouchability() {
+        val interactive = !hiddenBySelectedApp &&
+            !contentTransitioning &&
+            container.islandState.value.primary !is IslandContent.Idle
         applyTouchability(interactive)
     }
 

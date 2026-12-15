@@ -56,6 +56,8 @@ class IslandNotificationService : NotificationListenerService() {
     private var listenerComponent: ComponentName? = null
     private var mediaSessionManager: MediaSessionManager? = null
     private var currentControllers: List<MediaController> = emptyList()
+    /** Controllers currently carrying [controllerCallback]; kept separate from the selected one. */
+    private val registeredControllers = mutableListOf<MediaController>()
     private var currentController: MediaController? = null
     private var artworkJob: Job? = null
     private var artworkIdentity: String? = null
@@ -78,22 +80,27 @@ class IslandNotificationService : NotificationListenerService() {
     private val controllerCallback = object : MediaController.Callback() {
         override fun onPlaybackStateChanged(state: PlaybackState?) {
             if (destroyed) return
-            // A different session may have started playing; re-pick among the
-            // currently active controllers.
-            if (currentControllers.isNotEmpty()) {
-                bindControllers(currentControllers)
-            } else {
-                currentController?.let { publishMediaState(it, state) }
-            }
+            // Any active session can become the best candidate. This callback is
+            // registered on every active controller, not just the selected one, so
+            // a session that was already active can start playing later.
+            onControllerChanged()
         }
 
         override fun onMetadataChanged(metadata: MediaMetadata?) {
             if (destroyed) return
-            currentController?.let { publishMediaState(it, it.playbackState) }
+            onControllerChanged()
         }
 
         override fun onSessionDestroyed() {
             if (destroyed) return
+            refreshActiveSessions()
+        }
+    }
+
+    private fun onControllerChanged() {
+        if (currentControllers.isNotEmpty()) {
+            bindControllers(currentControllers)
+        } else {
             refreshActiveSessions()
         }
     }
@@ -112,6 +119,7 @@ class IslandNotificationService : NotificationListenerService() {
         super.onListenerDisconnected()
         Log.w(TAG, "Notification listener disconnected; requesting rebind")
         clearState()
+        teardownMediaSessions()
         scheduleRebind()
     }
 
@@ -129,7 +137,7 @@ class IslandNotificationService : NotificationListenerService() {
         container.onNotifications(emptyList())
         container.onTimer(null)
         container.onHeadsUp(null)
-        releaseCurrentController()
+        container.activeController = null
         container.onMediaSnapshot(null)
         clearArtwork()
         container.onMediaActions(MediaActions())
@@ -175,11 +183,16 @@ class IslandNotificationService : NotificationListenerService() {
         if (sbn == null) return
         if (sbn.packageName == packageName) return
         val item = toItem(sbn) ?: return
-        val existed = allItems.put(item.key, item) != null
+        val previous = allItems.put(item.key, item)
         registerIntents(sbn, item)
         publishNotifications()
         updateTimer()
-        if (!existed && shouldHeadsUp(item)) {
+        val contentChanged = previous != null &&
+            (previous.title != item.title || previous.text != item.text)
+        val isProgressUpdate = sbn.notification.extras?.containsKey(Notification.EXTRA_PROGRESS) == true
+        if (shouldHeadsUp(item) &&
+            (previous == null || (contentChanged && !isProgressUpdate))
+        ) {
             container.postHeadsUp(item)
         }
     }
@@ -337,9 +350,13 @@ class IslandNotificationService : NotificationListenerService() {
     // ---- Media sessions ----
 
     private fun setupMediaSessions() {
+        // onListenerConnected can be delivered again after a reconnect without an
+        // explicit teardown callback. Make setup idempotent instead of adding a
+        // duplicate OnActiveSessionsChangedListener.
+        teardownMediaSessions()
         val component = ComponentName(this, IslandNotificationService::class.java)
-        listenerComponent = component
         val manager = getSystemService(MediaSessionManager::class.java) ?: return
+        listenerComponent = component
         mediaSessionManager = manager
         try {
             manager.addOnActiveSessionsChangedListener(sessionsChangedListener, component)
@@ -371,45 +388,61 @@ class IslandNotificationService : NotificationListenerService() {
                 Log.w(TAG, "Unable to remove session listener", e)
             }
         }
-        releaseCurrentController()
+        unregisterAllControllerCallbacks()
+        currentController = null
+        container.activeController = null
         mediaSessionManager = null
         listenerComponent = null
         currentControllers = emptyList()
     }
 
-    private fun releaseCurrentController() {
-        val old = currentController
-        currentController = null
-        container.activeController = null
-        if (old != null) {
-            try {
-                old.unregisterCallback(controllerCallback)
-            } catch (e: Exception) {
-                Log.w(TAG, "Unable to unregister media callback", e)
+    private fun refreshControllerCallbacks(controllers: List<MediaController>) {
+        val wantedTokens = controllers.mapTo(HashSet()) { it.sessionToken }
+        val iterator = registeredControllers.iterator()
+        while (iterator.hasNext()) {
+            val registered = iterator.next()
+            if (registered.sessionToken !in wantedTokens) {
+                unregisterControllerCallback(registered)
+                iterator.remove()
             }
         }
+        val registeredTokens = registeredControllers.mapTo(HashSet()) { it.sessionToken }
+        for (controller in controllers) {
+            if (controller.sessionToken in registeredTokens) continue
+            try {
+                controller.registerCallback(controllerCallback, mainHandler)
+                registeredControllers += controller
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to register media callback", e)
+            }
+        }
+    }
+
+    private fun unregisterControllerCallback(controller: MediaController) {
+        try {
+            controller.unregisterCallback(controllerCallback)
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to unregister media callback", e)
+        }
+    }
+
+    private fun unregisterAllControllerCallbacks() {
+        registeredControllers.forEach(::unregisterControllerCallback)
+        registeredControllers.clear()
     }
 
     private fun bindControllers(controllers: List<MediaController>?) {
         if (destroyed) return
         val list = controllers.orEmpty()
         currentControllers = list
+        // Subscribe to every active session so a resume in a session that was
+        // already active (but not selected) still triggers re-selection.
+        refreshControllerCallbacks(list)
         val selected = pickController(list)
-        if (selected == null || currentController?.sessionToken != selected.sessionToken) {
-            releaseCurrentController()
-            if (selected != null) {
-                currentController = selected
-                container.activeController = selected
-                try {
-                    selected.registerCallback(controllerCallback, mainHandler)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Unable to register media callback", e)
-                }
-            }
-        }
-        val active = currentController
-        if (active != null) {
-            publishMediaState(active, active.playbackState)
+        currentController = selected
+        container.activeController = selected
+        if (selected != null) {
+            publishMediaState(selected)
         } else {
             container.onMediaSnapshot(null)
             clearArtwork()
@@ -432,10 +465,10 @@ class IslandNotificationService : NotificationListenerService() {
             ?: controllers.firstOrNull()
     }
 
-    private fun publishMediaState(controller: MediaController, stateOverride: PlaybackState?) {
+    private fun publishMediaState(controller: MediaController) {
         if (destroyed) return
         val metadata = controller.metadata
-        val state = stateOverride ?: controller.playbackState
+        val state = controller.playbackState
         if (metadata == null && state == null) {
             container.onMediaSnapshot(null)
             clearArtwork()
@@ -476,9 +509,14 @@ class IslandNotificationService : NotificationListenerService() {
         container.onMediaSnapshot(snapshot)
 
         val actionsMask = state?.actions ?: 0L
+        val canPlayPause = if (isPlaying) {
+            actionsMask and (PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE) != 0L
+        } else {
+            actionsMask and (PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PLAY_PAUSE) != 0L
+        }
         container.onMediaActions(
             MediaActions(
-                canPlayPause = true,
+                canPlayPause = canPlayPause,
                 canSkipNext = actionsMask and PlaybackState.ACTION_SKIP_TO_NEXT != 0L,
                 canSkipPrevious = actionsMask and PlaybackState.ACTION_SKIP_TO_PREVIOUS != 0L,
                 canSeek = actionsMask and PlaybackState.ACTION_SEEK_TO != 0L,

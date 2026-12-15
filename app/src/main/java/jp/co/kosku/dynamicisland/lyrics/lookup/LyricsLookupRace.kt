@@ -39,7 +39,10 @@ class LyricsLookupRace(
                 } catch (error: Throwable) {
                     FetchResult.Failed(attempt.providerId, error.message ?: error.javaClass.simpleName)
                 }
-                try { channel.send(result) } catch (_: CancellationException) { }
+                // The collector may have already closed the channel after the grace
+                // deadline. A late result must not fail the whole race via a
+                // ClosedSendChannelException from coroutineScope.
+                channel.trySend(result)
             }
         }
         val collected = mutableListOf<FetchResult>()

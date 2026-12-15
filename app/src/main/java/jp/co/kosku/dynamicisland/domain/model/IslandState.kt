@@ -48,6 +48,10 @@ data class TimerInfo(
         isPaused -> remainingMsAtDetection.coerceAtLeast(0L)
         else -> (targetAtElapsedMs - nowElapsedMs).coerceAtLeast(0L)
     }
+
+    /** Count-up timers run from zero; count-down timers stop once they reach zero. */
+    fun isRunningAt(nowElapsedMs: Long): Boolean =
+        !isPaused && (isCountUp || remainingAt(nowElapsedMs) > 0L)
 }
 
 /** Media control availability for the expanded island. */

@@ -490,6 +490,33 @@ class LyricsLookupTest {
     }
 
     @Test
+    fun lookupAdoptsSyncedLyricsOverBetterDurationPlainCandidate() = runTest {
+        val plain = FakeProvider("plain", priority = 0) {
+            FetchResult.Found(
+                providerId = "plain",
+                lyrics = Lyrics(plainText = "plain lyrics"),
+                durationMs = 200_000L
+            )
+        }
+        val synced = FakeProvider("synced", priority = 1) {
+            FetchResult.Found(
+                providerId = "synced",
+                lyrics = lines(10_000L, 20_000L),
+                durationMs = 200_300L
+            )
+        }
+        val lookup = service(this, listOf(plain, synced))
+
+        lookup.update(snapshot(title = "Synced wins", durationMs = 200_000L))
+        advanceUntilIdle()
+
+        val found = lookup.state.value as LookupState.Found
+        assertTrue(found.lyrics.isSynced)
+        assertEquals("line0", found.lyrics.syncedLines.first().text)
+        lookup.close()
+    }
+
+    @Test
     fun raceKeepsSearchingAfterPlainResultUntilSyncedProviderResponds() = runTest {
         val race = LyricsLookupRace()
         val duration = 200_000L

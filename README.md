@@ -16,7 +16,7 @@
 - **設定画面**: 権限状態の確認と設定ジャンプ、オーバーレイの開始/停止、表示・歌詞設定、島の横・縦位置調整、Xiaomi（MIUI / HyperOS）向けの追加設定ボタンを備えます。
 - **選択アプリ中の非表示**: ゲームなど対象アプリを設定画面で選ぶと、そのアプリが前面にある間は島を隠します。初期状態は OFF で、対象判定には任意の「使用状況へのアクセス」が必要です。
 
-通常の表示優先度は **再生中メディア > タイマー > 一時停止中メディア > 通知 > 待機** です。再生中に新着通知が来た場合だけ、通知元アプリ表示が一時的にメディア表示を置き換えます。下位の状態は展開表示のセカンダリ行に残ります。
+通常の表示優先度は **再生中メディア > タイマー > 一時停止中メディア > 通知 > 待機** です。再生中に新着通知が来た場合だけ、通知元アプリ表示が一時的に再生中メディアを置き換えます（動作中のタイマーは展開表示のセカンダリ行に残ります）。一時停止中のメディアやタイマーは通常の優先度を維持し、新着通知はセカンダリ行・インライン表示で扱います。
 
 ---
 
@@ -65,10 +65,10 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 ### データフロー
 
 1. `IslandNotificationService`（通知アクセス権限が必要）が通知とメディアセッションを監視し、`AppContainer` の `StateFlow` を更新します。
-2. `AppContainer` がメディアスナップショットの変化を `LyricsLookupService.update()` に渡します。同一トラックでは再検索しません。
+2. `AppContainer` がメディアスナップショットの変化を `LyricsLookupService.update()` に渡します。同一トラックでは再検索しません。歌詞表示がOFFのとき、またはオーバーレイ停止中は検索せず、進行中の検索も破棄します。
 3. `StateCoordinator.resolve()` が各状態を統合し、`islandState` を生成します。歌詞・タイマー・通知は画面更新のたびに現在時刻から再計算されます。
-4. `IslandOverlayService` が `TYPE_APPLICATION_OVERLAY` の `ComposeView` で `DynamicIslandRoot` を描画します。ウィンドウは画面幅 × 520dp の固定サイズで、島の矩形だけをタッチ領域として指定します。`FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL` とディスプレイカットアウト常時使用を設定し、位置は横 -80〜80dp、縦 0〜64dp（既定は中央・上端から 8dp）です。
-5. 展開・縮小はComposeの `AnimatedContent` とspring `SizeTransform` で行い、WindowManagerのウィンドウは毎フレームリサイズしません。歌詞表示中は約30fps、メディア再生中またはタイマー動作中は1秒ごとに `tick()` を呼び、停止・待機中はポーリングしません。30fpsの時刻収集は表示中の子Composableに閉じています。
+4. `IslandOverlayService` が `TYPE_APPLICATION_OVERLAY` の `ComposeView` で `DynamicIslandRoot` を描画します。ウィンドウはコンテンツの安定サイズに合わせて可変リサイズします。`FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL` とディスプレイカットアウト常時使用を設定し、位置は横 -80〜80dp、縦 0〜64dp（既定は中央・上端から 8dp）です。展開・縮小アニメーション中やサイズ変更のデバウンス中は `FLAG_NOT_TOUCHABLE` を付け、透明余白が背面タップを吸わないようにします。
+5. 展開・縮小はComposeの `AnimatedContent` とspring `SizeTransform` で行い、WindowManagerのウィンドウは毎フレームリサイズしません。実際のメディア／タイマー状態を基準に、再生中またはタイマー動作中は1秒ごとに `tick()` を呼び、歌詞表示中は加えて約30fpsで更新します。停止・待機中はポーリングしません。30fpsの時刻収集は表示中の子Composableに閉じています。一時停止中の波形アニメーションは停止し、選択アプリで隠している間はComposeのライフサイクルを一時停止します。
 
 ### メディアと位置解決
 
@@ -85,11 +85,11 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 - **PetitLyrics**: 構造化POST APIに`lyricsType=3`で検索可能な曲ごとに1回だけ問い合わせます（曲名またはartistが正規化後に空なら送信しません）。単語同期`<wsy>`、LRC、プレーン歌詞を解析し、`duration`はミリ秒として扱います（[参照実装](https://raw.githubusercontent.com/sydlexius/canticle/main/internal/petitlyrics/client.go)）。tier 2のLSYバイナリはテキスト歌詞を組み合わせる別要求が必要なため、1要求制約により扱いません。PetitLyricsには設定でOFFにできない30秒の最低間隔も設定しています。
 - **NetEase**: 非公式の旧HTTPS検索APIで上位10件を調べ、曲名・アーティストの厳格一致と、両方の曲長がある場合は差±8秒以内で候補を絞ってから歌詞APIを呼びます。歌詞APIの`lrc.lyric`（原文）だけを使い、翻訳欄は混ぜません。
 - **トラック同一性**: 正規化したアーティスト名・タイトルで判定し、アルバム名と曲長はidentityから除外します。タイトルかアーティストが空の場合は検索しません。
-- **検索の開始条件**: 同一キーが2秒（`settleMs`）継続した場合のみ検索します。キー変更・結果到着時に世代番号を照合し、古い曲の結果は破棄します。
-- **キャッシュ**: LRU 256件（`providerId|identity`キー）。`Found`と`Miss`を保存し、`Failed`は保存しません。同期歌詞以外の結果とMissは10分で失効します。
-- **レート制限**: プロバイダー別トークンバケット（burst 10、以降0.5 request/秒）。HTTP 429は当該曲で再試行せずMissとして扱い、`Retry-After`を受け取った場合は同じプロバイダーへの後続要求をcooldownします。PetitLyricsにはさらに30秒の最低間隔があります。
-- **レースとtimeout**: 未キャッシュのプロバイダーを並列実行し、最初の`Found`から2秒の猶予、全体で12秒の締切で打ち切ります。プロバイダーtimeoutは設定可能で、既定15秒（2〜20秒）。全体期限が先に来ればキャンセルされます。
-- **ランキング**: 曲長が分かる候補は差±8秒超、最終歌詞行が曲長+2秒を超える候補を除外します。複数の歌詞候補に共通行がある場合は行時刻の中央値ずれ2.5秒超、複数行のドリフト1.5秒超を棄却します。比較対象がなくalignmentを計算できない単一候補は、alignmentだけを理由に棄却しません。残りを曲長一致・同期品質・provider優先度などで採点します。
+- **検索の開始条件**: 同一キーが2秒（`settleMs`）継続した場合のみ検索します。キー変更・結果到着時に世代番号を照合し、古い曲の結果は破棄します。歌詞表示OFFまたはオーバーレイ停止中は検索を開始せず、進行中の検索も破棄します。
+- **キャッシュ**: LRU 256件（`providerId|identity`キー）。`Found`と`Miss`を保存し、`Failed`は保存しません。同期歌詞以外の結果とMissは10分で失効します。429由来のMissは30秒で失効します。
+- **レート制限**: プロバイダー別トークンバケット（burst 10、以降0.5 request/秒）。HTTP 429は当該曲で即時再試行せずMissとして扱い、`Retry-After`を受け取った場合は同じプロバイダーへの後続要求をcooldownします。PetitLyricsにはさらに30秒の最低間隔があります。cooldownとキャッシュの失効後は、同一トラックでも検索が再開され得ます。
+- **レースとtimeout**: 未キャッシュのプロバイダーを並列実行し、最初の同期歌詞`Found`から2秒の猶予、全体で12秒の締切で打ち切ります。プロバイダーtimeoutは設定可能で、既定15秒（2〜20秒）。全体期限が先に来ればキャンセルされます。ブロッキングHTTPはキャンセル時に接続を切断して中断します。
+- **ランキング**: 曲長が分かる候補は差±8秒超、最終歌詞行が曲長+2秒を超える候補を除外します。複数の歌詞候補に共通行がある場合は行時刻の中央値ずれ2.5秒超、複数行のドリフト1.5秒超を棄却します。比較対象がなくalignmentを計算できない単一候補は、alignmentだけを理由に棄却しません。同期歌詞候補が1件でもあればプレーン歌詞候補は採用対象から外し、残りを曲長一致・同期品質・provider優先度などで採点します。
 - **診断**: 設定画面には直近20曲分のprovider結果と検索所要時間を表示します。履歴は端末メモリ内のみです。PetitLyricsの`NoSongs`が3曲連続すると、API変更またはclientAppId問題の疑いを表示します。
 - **表示**: 同期歌詞（`syncedLines`）が取得でき、再生ゲートが開いているときだけ歌詞を表示します。プレーン歌詞のみのレスポンスは取得・記録しますが島には表示せず、曲名・アーティスト表示になります。
 - **パーサー**: LRC（複数タイムスタンプ、`[offset:]`、拡張単語タグ `<mm:ss.xx>`、プレーン歌詞）、PetitLyricsの`<wsy>`、KRC（`krc1`ヘッダー+XOR+zlib）、TTML（`<p>`/`<span>`、`ttm:role="x-bg"`、XXE無効、深さ制限）を実装しています。KRC/TTMLを返すproviderはまだ接続していません。
@@ -98,7 +98,7 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 ### タイマーと通知
 
 - 通知リスナーは自パッケージの通知とグループサマリーを除外し、進行中・メディアスタイルの通知を「通知アイコン一覧」から除外します（タイマー検出には利用）。
-- 新着通知は、進行中でもメディアスタイルでもなく、タイトルまたは本文がある場合のみ一時表示（既定 3 秒）します。音楽再生中は、通知元アプリのアイコンと名前だけを表示し、期限後に通常の音楽表示へ戻ります。
+- 新着通知は、進行中でもメディアスタイルでもなく、タイトルまたは本文がある場合のみ一時表示（既定 3 秒）します。同じ通知キーの更新でもタイトルまたは本文が変わり、進行中通知・プログレス通知でなければ新着として扱います。音楽再生中は、通知元アプリのアイコンと名前だけを表示し、期限後に通常の音楽表示へ戻ります。一時停止中メディアやタイマーは新着通知で上書きせず、通常の優先度を維持します。
 - 通知タップは元の `contentIntent` を発火し、失敗時は対象アプリの起動インテントを試します。
 - タイマーはメディアスタイルでない通知で、chronometer を持つかカテゴリが `alarm` / `timer` / `stopwatch` のものを候補にし、スコア順で 1 件を選びます。`Notification.when` を目標時刻として単調時刻に変換します。chronometer がある場合、カウントダウン指定または `alarm`/`timer` カテゴリならカウントダウン、それ以外はカウントアップとして扱います。展開表示のアクションボタンは通知のアクション `PendingIntent` を実行します。
 - タイマーは元の通知が消えると島からも消えます。0 秒に達しても自動で消えず、一時停止状態の検出は行いません（`isPaused` は常に false）。
@@ -179,8 +179,8 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 
 - タップで折りたたみ／展開を切り替えます。
 - 設定画面の横・縦スライダーで保存位置を調整できます（横 -80〜80dp、縦 0〜64dp）。横ドラッグは従来どおり最大 ±56dp の一時的な視覚効果です。
-- 展開時はクロスフェードしながらspringでサイズが変わります。
-- 展開時のメディア表示にはアートワーク、曲情報、歌詞、シークバー、前後スキップ、再生/一時停止があります。
+- 展開時はクロスフェードしながらspringでサイズが変わります。展開・縮小やサイズ変更のアニメーション中は、透明余白が背面タップを吸わないよう島のタッチを一時的に無効化します。
+- 展開時のメディア表示にはアートワーク、曲情報、歌詞、シークバー、前後スキップ、再生/一時停止があります。再生/一時停止・スキップ・シークは、セッションが報告した対応操作に応じて有効になります。
 - 展開時の通知一覧は行タップで通知を開きます（通知アクションボタンは一覧には表示しません）。
 - 待機時に「完全に隠す」が ON の場合、オーバーレイの中身は描画されません。
 
@@ -189,9 +189,9 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 Android実機でオーバーレイ権限と通知アクセス権限を許可して島を起動し、次を確認します。
 
 1. 島を折りたたみ／展開する操作を10回繰り返し、文字の重なり、段階的な跳び、シークバーのつまみ位置のずれがないか確認します。
-2. 島の左右の余白と、固定ウィンドウ内で島より下の領域をタップ・スワイプし、背面アプリのタップやスクロールが反応するか確認します。
-3. 島の内側をタップし、展開／折りたたみが反応するか確認します。
-4. Logcatで `IslandOverlayService` の `Touchable-region reflection unavailable` 警告が出ていないか確認します。タッチ領域の設定はAndroidの内部ViewTreeObserver APIへのreflectionを使うため、端末・OSごとに挙動を確認してください。
+2. 島の左右の余白や、通知到着・消去でサイズが変わった直後の領域をタップ・スワイプし、背面アプリのタップやスクロールが反応するか確認します。
+3. 展開・縮小アニメーション完了後に島の内側をタップし、展開／折りたたみが反応するか確認します。アニメーション中は背面にタップが通ることを確認します。
+4. Logcatで `IslandOverlayService` の `Unable to resize overlay window` / `Unable to update overlay touchability` 警告が出ていないか確認します。ウィンドウのタッチ可能状態は、表示状態とアニメーション中フラグから決まります。
 
 このリポジトリのビルド環境では実機確認は行っていません。結果は端末名、Androidバージョン、タッチ透過・アニメーションの各結果とともに記録してください。
 
@@ -199,10 +199,10 @@ Android実機でオーバーレイ権限と通知アクセス権限を許可し�
 
 ## ビルドとテスト
 
-前提: JDK 17、Android SDK（Platform 35 / Build-Tools）。このリポジトリのワークスペースでは Android SDK が `/workspace/.android-sdk` にあります。
+前提: JDK 17 以上、Android SDK（Platform 35 / Build-Tools 35.0.0）。`ANDROID_HOME` / `ANDROID_SDK_ROOT` をSDKのパスに設定してください。
 
 ```bash
-ANDROID_HOME=/workspace/.android-sdk ANDROID_SDK_ROOT=/workspace/.android-sdk \
+ANDROID_HOME=/path/to/Android/Sdk ANDROID_SDK_ROOT=/path/to/Android/Sdk \
   ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon
 ```
 
@@ -212,7 +212,7 @@ ANDROID_HOME=/workspace/.android-sdk ANDROID_SDK_ROOT=/workspace/.android-sdk \
 
 ### 最終確認結果
 
-- 変更後に上記コマンドを実行し、**BUILD SUCCESSFUL（exit code 0）** を確認しました。debugのJVM単体テストは **78件成功・失敗0・skip 0** です。JSON解析にはtest-scopeの`org.json`依存を使い、provider fixtureテストも実行しています。
+- 変更後に上記コマンドを実行し、**BUILD SUCCESSFUL（exit code 0）** を確認しました。debugのJVM単体テストは **109件成功・失敗0・skip 0** です。JSON解析にはtest-scopeの`org.json`依存を使い、provider fixtureテストも実行しています。
 - デバッグ APK: `app/build/outputs/apk/debug/app-debug.apk`。
 - 実機・エミュレータでのインストールや動作確認は行っていません（Xiaomi 実機は未接続）。instrumentation テストもありません。
 
@@ -251,20 +251,21 @@ LRCLIB/NetEaseの✓は同期LRC候補、—は今回確認できなかったこ
 
 ## テストカバレッジ
 
-JVM 単体テストは12ファイル・78ケースで、Androidフレームワークに依存しないロジックを対象にしています。
+JVM 単体テストは13ファイル・109ケースで、Androidフレームワークに依存しないロジックを対象にしています。
 
 | ファイル | 件数 | 対象 |
 |---|---|---|
 | `core/foreground/ForegroundAppTrackerTest.kt` | 8 | 前面イベントの追跡、選択アプリによる非表示判定、権限なし・検知失敗時のfail-open |
 | `ui/HiddenAppsPickerDialogTest.kt` | 6 | インストール済みアプリの変換、除外・重複排除、ラベル補完、並べ替え、古い選択、選択切り替え |
-| `domain/StateCoordinatorTest.kt` | 4 | 再生中メディア、通知元の一時表示、一時停止メディアとタイマーの優先順位 |
-| `domain/TimerDetectorTest.kt` | 2 | 通知からのタイマー検出と誤検出防止 |
+| `domain/StateCoordinatorTest.kt` | 7 | 再生中メディア、通知元の一時表示、ヘッドアップと通常優先度、一時停止メディアとタイマーの優先順位 |
+| `domain/TimerDetectorTest.kt` | 3 | 通知からのタイマー検出、誤検出防止、カウントアップ／カウントダウンの実行中判定 |
 | `lyrics/LyricsParserTest.kt` | 9 | LRC/KRC/TTMLの解析、安全上限、不正XML、外部エンティティ拒否 |
-| `lyrics/LyricsProviderTest.kt` | 8 | LRCLIB exact/search、逐次クエリ間隔、slow exact後のsearch、429処理 |
-| `lyrics/LyricsRankingTest.kt` | 5 | 曲長±8秒、歌詞終端、alignment、単一候補、provider優先度 |
-| `lyrics/LyricsSyncTest.kt` | 7 | 位置補間、再生速度、一時停止、歌詞行、PlaybackGate |
-| `lyrics/LyricsLookupTest.kt` | 17 | identity、settle、miss TTL、Found格上げ、provider別cooldown、診断履歴、PetitLyrics空応答警告・30秒間隔、rate limiter、race |
+| `lyrics/LyricsProviderTest.kt` | 10 | LRCLIB exact/search、逐次クエリ間隔、slow exact後のsearch、429処理 |
+| `lyrics/LyricsRankingTest.kt` | 7 | 曲長±8秒、歌詞終端、alignment、単一候補、provider優先度、同期歌詞の優先 |
+| `lyrics/LyricsSyncTest.kt` | 16 | 位置補間、再生速度、一時停止、歌詞行、PlaybackGate |
+| `lyrics/LyricsLookupTest.kt` | 25 | identity、settle、miss TTL、Found格上げ、provider別cooldown、診断履歴、PetitLyrics空応答警告・30秒間隔、rate limiter、race、同期歌詞の採用 |
 | `lyrics/LyricsTrackIdentityTest.kt` | 1 | アーティスト・曲名のidentity正規化 |
+| `lyrics/LyricsVisibilityDiagnosticsTest.kt` | 6 | 歌詞表示可否の理由分類 |
 | `lyrics/PetitLyricsProviderTest.kt` | 6 | POST値、XML/Base64、単語同期、正規化後metadata空の拒否、曲長ms単位、空応答・入力上限 |
 | `lyrics/NetEaseProviderTest.kt` | 5 | 候補厳格照合、原文LRC、翻訳除外、空応答、429 |
 
@@ -272,8 +273,8 @@ JVM 単体テストは12ファイル・78ケースで、Androidフレームワ�
 
 - Android フレームワーク層: `IslandNotificationService`、`IslandOverlayService`、`MainActivity`、通知/メディアセッション収集、`WindowManager`、`SharedPreferences`、Compose UI（`DynamicIslandComposables`、`LyricsView` の単語ハイライト／マーキー描画）
 - 3 providerのライブHTTP通信・実APIの応答変化（providerのJSON/XML解析はfixtureを使った単体テストで確認）
-- `StateCoordinator` のタイマーを含む複合状態、`TimerDetector` のタイマー推定
-- `AppContainer` の配線（キャッシュ・レート制限・設定反映を含む）
+- `StateCoordinator` のタイマーを含む全複合パターン、`TimerDetector` の全通知バリエーション
+- `AppContainer` の配線（歌詞機能ON/OFF・オーバーレイ実行状態による検索ゲート、キャッシュ・レート制限・設定反映を含む）
 - 実機での MIUI/HyperOS 挙動、オーバーレイ表示、通知リスナー、メディアセッション、音楽アプリ再生から島表示までのend-to-end動作
 
 ---
@@ -286,10 +287,10 @@ JVM 単体テストは12ファイル・78ケースで、Androidフレームワ�
 - **ネットワーク検索**: 3 providerは並列に走るため、優先度は採用候補の採点に反映されます。ネットワーク不通、候補不一致、timeout時は同期歌詞なし表示（曲名・アーティスト表示）になります。
 - **プレーン歌詞は表示されない**: 同期歌詞がない場合、取得したプレーン歌詞は島に描画されません。
 - **KRC / TTML は未接続**: パーサーとテストはありますが、これらを返すプロバイダーは同梱していません。
-- **LRCLIB の JSON 抽出は簡易実装**: 依存を増やさないための文字列走査であり、完全な JSON パーサーではありません。
 - **一時停止中は歌詞を表示しない**: メディア情報と操作ボタンは残りますが、歌詞は再生中かつPlaybackGateが開いている間だけ表示します。
 - **タイマー検出は通知依存**: 通知の chronometer / カテゴリに依存するため、対象アプリがその形式の通知を出さない場合は検出できません。一時停止の検出、0 秒到達時の自動消去、アラームの鳴動処理は行いません。`alarm` カテゴリはカウントダウン扱いになるヒューリスティックです。
-- **通知の新着表示**: 新着の一時表示は進行中・メディアスタイル通知では行われません。展開通知一覧には通知アクションを表示しません。
+- **通知の新着表示**: 新着の一時表示は進行中・メディアスタイル・プログレス通知の更新では行われません。同じ通知キーの更新はタイトルまたは本文が変わった場合のみ新着として扱います。展開通知一覧には通知アクションを表示しません。再生中メディアを置き換える通知元アプリ表示中は、展開してもタイマー以外のセカンダリ情報（通知一覧・メディア詳細）は表示されません。
+- **アニメーション中のタップ**: 展開・縮小やサイズ変更のアニメーション中は、透明余白が背面タップを吸わないよう島へのタッチを一時的に無効化します。アニメーション完了後に再び有効になります。
 - **ドラッグ操作は視覚効果のみ**: 横ドラッグは一時的に島を動かし、離すと設定済みの位置に戻ります。保存位置の調整は設定画面のスライダーを使います。
 - **アイコン／ラベル解決**: PackageManager照会はバックグラウンドで行い、アイコンとラベルのメモリcacheはそれぞれ最大128件です。cacheは永続化しません。
 - **フォアグラウンドサービス**: 通知権限がない場合、Android 13+ では常駐通知が表示されないことがあります。MIUI の省電力設定によりサービスやリスナーが停止される可能性があります。

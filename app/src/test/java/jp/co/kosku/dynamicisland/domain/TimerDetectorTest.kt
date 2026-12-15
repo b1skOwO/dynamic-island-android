@@ -1,9 +1,12 @@
 package jp.co.kosku.dynamicisland.domain
 
 import jp.co.kosku.dynamicisland.domain.model.AppNotificationItem
+import jp.co.kosku.dynamicisland.domain.model.TimerInfo
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TimerDetectorTest {
@@ -51,5 +54,32 @@ class TimerDetectorTest {
 
         assertNotNull(detected)
         assertEquals(notification.key, detected?.key)
+    }
+
+    @Test
+    fun countUpTimerIsRunningAtZeroButExpiredCountdownIsNot() {
+        val countUp = TimerInfo(
+            key = "stopwatch",
+            title = "Stopwatch",
+            targetAtElapsedMs = nowElapsedMs,
+            remainingMsAtDetection = 0L,
+            isPaused = false,
+            isCountUp = true,
+            actions = emptyList()
+        )
+        val countdown = TimerInfo(
+            key = "timer",
+            title = "Timer",
+            targetAtElapsedMs = nowElapsedMs - 1_000L,
+            remainingMsAtDetection = 1_000L,
+            isPaused = false,
+            isCountUp = false,
+            actions = emptyList()
+        )
+
+        assertTrue(countUp.isRunningAt(nowElapsedMs))
+        assertTrue(countUp.isRunningAt(nowElapsedMs + 60_000L))
+        assertFalse(countdown.isRunningAt(nowElapsedMs))
+        assertFalse(countdown.copy(isPaused = true).isRunningAt(nowElapsedMs - 500L))
     }
 }

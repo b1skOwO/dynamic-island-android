@@ -103,16 +103,67 @@ class StateCoordinatorTest {
     }
 
     @Test
-    fun headsUpWithoutActivePlaybackKeepsNormalNotificationBehavior() {
+    fun headsUpWithoutActivePlaybackKeepsNormalPriority() {
         val source = notification("source")
         val state = StateCoordinator.resolve(
             input(media = media(isPlaying = false), headsUp = source)
         )
 
+        assertTrue(state.primary is IslandContent.Media)
+        val notifications = state.secondary.filterIsInstance<IslandContent.Notifications>().single()
+        assertFalse(notifications.sourceOnly)
+        assertEquals(source.key, notifications.headsUpAlert?.key)
+    }
+
+    @Test
+    fun sourceOnlyAlertKeepsRunningTimerInSecondary() {
+        val source = notification("source")
+        val timer = TimerInfo(
+            key = "timer",
+            title = "Timer",
+            targetAtElapsedMs = 31_000L,
+            remainingMsAtDetection = 30_000L,
+            isPaused = false,
+            isCountUp = false,
+            actions = emptyList()
+        )
+        val state = StateCoordinator.resolve(
+            input(
+                media = media(isPlaying = true),
+                timer = timer,
+                headsUp = source
+            )
+        )
+
         val primary = state.primary as? IslandContent.Notifications
         assertTrue(primary != null)
-        assertFalse(primary!!.sourceOnly)
+        assertTrue(primary!!.sourceOnly)
         assertEquals(source.key, primary.headsUpAlert?.key)
+        assertTrue(state.secondary.any { it is IslandContent.Timer && it.key == "timer" })
+    }
+
+    @Test
+    fun headsUpDoesNotOverrideAnActiveTimerWithoutMedia() {
+        val source = notification("source")
+        val timer = TimerInfo(
+            key = "timer",
+            title = "Timer",
+            targetAtElapsedMs = 31_000L,
+            remainingMsAtDetection = 30_000L,
+            isPaused = false,
+            isCountUp = false,
+            actions = emptyList()
+        )
+        val state = StateCoordinator.resolve(
+            input(
+                timer = timer,
+                headsUp = source
+            )
+        )
+
+        assertTrue(state.primary is IslandContent.Timer)
+        val notifications = state.secondary.filterIsInstance<IslandContent.Notifications>().single()
+        assertEquals(source.key, notifications.headsUpAlert?.key)
     }
 
     @Test

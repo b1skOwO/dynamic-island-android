@@ -45,6 +45,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
@@ -115,7 +116,14 @@ class AppContainer(context: Context) {
     init {
         rateLimiter.setMinimumIntervalMs("petitlyrics", 30_000L)
         scope.launch {
-            media.collect { lyrics.update(it) }
+            // Lyrics are a network feature: do not query providers while the user has
+            // disabled lyrics or while the overlay is not running. Clearing the lookup
+            // also cancels any in-flight search.
+            combine(media, settings.state, overlayRunning) { snapshot, settingsState, running ->
+                snapshot.takeIf { settingsState.lyricsEnabled && running }
+            }
+                .distinctUntilChanged()
+                .collect { lyrics.update(it) }
         }
         scope.launch {
             settings.state.collect { rateLimiter.setEnabled(it.rateLimitEnabled) }
@@ -323,6 +331,7 @@ class AppContainer(context: Context) {
 
     fun togglePlayPause() {
         val controller = activeController ?: return
+        if (!mediaActions.value.canPlayPause) return
         val playing = media.value?.isPlaying == true
         try {
             if (playing) controller.transportControls.pause() else controller.transportControls.play()

@@ -35,7 +35,11 @@ object LyricsRanker {
     fun rank(track: LyricsTrack, candidates: List<LyricsCandidate>): List<RankedCandidate> {
         val structurallyValid = candidates.filter { isStructurallyValid(track, it) }
         if (structurallyValid.isEmpty()) return emptyList()
-        val prepared = structurallyValid.map { it to syncedLines(it.lyrics) }
+        // Timed lyrics are the only thing the island can render. Never let a plain
+        // candidate outrank a timed one just because its duration or priority is better.
+        val rankedPool = structurallyValid.filter { it.lyrics.isSynced }
+            .ifEmpty { structurallyValid }
+        val prepared = rankedPool.map { it to syncedLines(it.lyrics) }
         val ranked = mutableListOf<RankedCandidate>()
         for ((candidate, lines) in prepared) {
             val alignment = bestAlignment(lines, prepared.filter { it.first !== candidate })

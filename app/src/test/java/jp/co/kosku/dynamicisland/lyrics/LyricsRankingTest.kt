@@ -80,6 +80,38 @@ class LyricsRankingTest {
     }
 
     @Test
+    fun syncedLyricsBeatAPlainCandidateWithBetterDurationAndPriority() {
+        val track = track(durationMs = 200_000L)
+        val plain = LyricsCandidate(
+            providerId = "plain",
+            priority = 0,
+            lyrics = Lyrics(plainText = "plain lyrics"),
+            durationMs = 200_000L
+        )
+        // 300ms duration difference and a lower priority would have lost under the
+        // old single score formula: 100 (plain) vs 100 - 3 + 5 - 3 = 99.
+        val synced = candidate("synced", priority = 1, durationMs = 200_300L, starts = listOf(10_000, 20_000))
+
+        val ranked = LyricsRanker.rank(track, listOf(plain, synced))
+
+        assertEquals("synced", ranked.single().candidate.providerId)
+        assertEquals("synced", LyricsRanker.selectBest(track, listOf(plain, synced))?.providerId)
+    }
+
+    @Test
+    fun plainCandidateIsStillSelectableWhenNoSyncedCandidateExists() {
+        val track = track(durationMs = 200_000L)
+        val plain = LyricsCandidate(
+            providerId = "plain",
+            priority = 0,
+            lyrics = Lyrics(plainText = "plain lyrics"),
+            durationMs = 200_000L
+        )
+
+        assertEquals("plain", LyricsRanker.selectBest(track, listOf(plain))?.providerId)
+    }
+
+    @Test
     fun alignmentPreferenceRejectsOffsetCandidateAndKeepsMatchingOne() {
         val track = track(durationMs = 200_000L)
         // A and B align (same timings); C is shifted by 8 seconds.

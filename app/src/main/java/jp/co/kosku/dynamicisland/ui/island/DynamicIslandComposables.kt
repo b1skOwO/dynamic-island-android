@@ -118,7 +118,8 @@ private val IslandColorScheme = darkColorScheme(
 @Composable
 fun DynamicIslandRoot(
     container: AppContainer,
-    onResizeWindow: (widthPx: Int, heightPx: Int, reason: String) -> Boolean
+    onResizeWindow: (widthPx: Int, heightPx: Int, reason: String) -> Boolean,
+    onTransitioningChange: (Boolean) -> Unit = {}
 ) {
     val state by container.islandState.collectAsState()
     val artwork by container.artwork.collectAsState()
@@ -151,6 +152,16 @@ fun DynamicIslandRoot(
         targetState = expanded && canExpand,
         label = "island-expanded-content"
     )
+
+    // While the window is being resized / animated it can be larger than the visible
+    // island. Disable incoming touches for that period so the transparent margin does
+    // not swallow taps meant for the app underneath. The overlay service translates
+    // this into WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.
+    val windowTransitioning = preparingExpansion || preparingCollapse ||
+        contentTransition.isRunning || pendingShrinkSize != null
+    LaunchedEffect(windowTransitioning) {
+        onTransitioningChange(windowTransitioning)
+    }
 
     LaunchedEffect(canExpand) {
         if (!canExpand) {
@@ -524,40 +535,48 @@ private fun CollapsedContentPremeasure(
 }
 
 /**
- * Battery-aware ticker:
- *  - lyrics visible + playing  -> ~30 Hz interpolation (`withFrameMillis`)
- *  - media playing or timer    -> 1 Hz polling
- *  - paused / idle             -> no polling at all
+ * Battery-aware ticker.
+ *
+ * The media/timer state is read from [AppContainer], not from the currently displayed
+ * [IslandUiState]. A transient source-only alert hides the media row, but playback (and
+ * the PlaybackGate) must keep advancing. Likewise a timer can be in the secondary rows
+ * and still needs its display refreshed.
+ *
+ *  - any playback or running timer -> 1 Hz baseline (keeps gate/timer alive)
+ *  - lyrics visible + playing      -> additionally ~30 Hz interpolation (`withFrameMillis`)
+ *  - paused / idle                 -> no polling at all
  */
 @Composable
 private fun IslandTicker(container: AppContainer, state: IslandUiState) {
-    val mediaPlaying = (state.primary as? IslandContent.Media)?.snapshot?.isPlaying == true ||
-        state.secondary.any { it is IslandContent.Media && it.snapshot.isPlaying }
-    val lyricsActive = (state.primary as? IslandContent.Media)?.lyricsUiState is LyricsUiState.Active ||
-        state.secondary.any { it is IslandContent.Media && it.lyricsUiState is LyricsUiState.Active }
-    val timerRunning = (state.primary as? IslandContent.Timer)?.let { !it.isPaused && it.remainingMs > 0L } == true ||
-        state.secondary.any { it is IslandContent.Timer && !it.isPaused && it.remainingMs > 0L }
+    val media by container.media.collectAsState()
+    val timer by container.timer.collectAsState()
+    val mediaPlaying = media?.isPlaying == true
+    val timerCandidate = timer?.takeIf { it.isRunningAt(container.clock.nowMs()) }
+    // Secondary rows never render lyrics, so only the primary media slot needs 30 Hz.
+    val lyricsVisible = (state.primary as? IslandContent.Media)?.lyricsUiState is LyricsUiState.Active
 
-    LaunchedEffect(mediaPlaying, lyricsActive, timerRunning) {
-        when {
-            mediaPlaying && lyricsActive -> {
-                var lastTickFrameMs = 0L
-                while (true) {
-                    withFrameMillis { frameTimeMs ->
-                        if (frameTimeMs - lastTickFrameMs >= LYRICS_TICK_INTERVAL_MS) {
-                            lastTickFrameMs = frameTimeMs
-                            container.tick()
-                        }
-                    }
-                }
-            }
-            mediaPlaying || timerRunning -> {
-                while (true) {
-                    delay(1_000L)
+    LaunchedEffect(mediaPlaying, timerCandidate) {
+        if (!mediaPlaying && timerCandidate == null) return@LaunchedEffect
+        while (true) {
+            delay(1_000L)
+            container.tick()
+            val now = container.clock.nowMs()
+            val mediaStillPlaying = container.media.value?.isPlaying == true
+            val timerStillRunning = container.timer.value?.isRunningAt(now) == true
+            if (!mediaStillPlaying && !timerStillRunning) break
+        }
+    }
+
+    LaunchedEffect(mediaPlaying, lyricsVisible) {
+        if (!mediaPlaying || !lyricsVisible) return@LaunchedEffect
+        var lastTickFrameMs = 0L
+        while (true) {
+            withFrameMillis { frameTimeMs ->
+                if (frameTimeMs - lastTickFrameMs >= LYRICS_TICK_INTERVAL_MS) {
+                    lastTickFrameMs = frameTimeMs
                     container.tick()
                 }
             }
-            else -> Unit
         }
     }
 }
@@ -880,7 +899,10 @@ private fun ExpandedMedia(
                 onClick = { container.skipPrevious() }
             )
             Spacer(Modifier.width(18.dp))
-            PlayPauseButton(isPlaying = snapshot.isPlaying) { container.togglePlayPause() }
+            PlayPauseButton(
+                isPlaying = snapshot.isPlaying,
+                enabled = actions.canPlayPause
+            ) { container.togglePlayPause() }
             Spacer(Modifier.width(18.dp))
             ControlButton(
                 glyph = "⏭",
@@ -1212,6 +1234,16 @@ private fun PlaybackWaveform(
     barColor: Color,
     modifier: Modifier = Modifier
 ) {
+    if (isPlaying) {
+        AnimatedPlaybackWaveform(barColor, modifier)
+    } else {
+        StaticPlaybackWaveform(barColor, modifier)
+    }
+}
+
+/** Only composed while playing: otherwise the infinite transition would keep requesting frames. */
+@Composable
+private fun AnimatedPlaybackWaveform(barColor: Color, modifier: Modifier = Modifier) {
     val transition = rememberInfiniteTransition(label = "waveform")
     val amplitudes = List(BAR_COUNT) { index ->
         transition.animateFloat(
@@ -1232,17 +1264,34 @@ private fun PlaybackWaveform(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        amplitudes.forEachIndexed { index, amplitude ->
-            val fraction = if (isPlaying) amplitude.value else 0.28f + 0.06f * (index % 3)
-            Box(
-                modifier = Modifier
-                    .width(2.dp)
-                    .height(BAR_MAX_HEIGHT * fraction.coerceIn(0.12f, 1f))
-                    .clip(RoundedCornerShape(1.dp))
-                    .background(barColor)
-            )
+        amplitudes.forEach { amplitude ->
+            PlaybackWaveformBar(amplitude.value, barColor)
         }
     }
+}
+
+@Composable
+private fun StaticPlaybackWaveform(barColor: Color, modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier.height(BAR_MAX_HEIGHT),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        repeat(BAR_COUNT) { index ->
+            PlaybackWaveformBar(0.28f + 0.06f * (index % 3), barColor)
+        }
+    }
+}
+
+@Composable
+private fun PlaybackWaveformBar(fraction: Float, color: Color) {
+    Box(
+        modifier = Modifier
+            .width(2.dp)
+            .height(BAR_MAX_HEIGHT * fraction.coerceIn(0.12f, 1f))
+            .clip(RoundedCornerShape(1.dp))
+            .background(color)
+    )
 }
 
 private val BAR_MAX_HEIGHT = 16.dp
@@ -1309,18 +1358,22 @@ private fun ControlButton(
 }
 
 @Composable
-private fun PlayPauseButton(isPlaying: Boolean, onClick: () -> Unit) {
+private fun PlayPauseButton(
+    isPlaying: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
     Box(
         modifier = Modifier
             .size(42.dp)
             .clip(CircleShape)
-            .background(Color.White)
-            .clickable(onClick = onClick),
+            .background(Color.White.copy(alpha = if (enabled) 1f else 0.28f))
+            .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = if (isPlaying) "⏸" else "▶",
-            color = Color.Black,
+            color = Color.Black.copy(alpha = if (enabled) 1f else 0.5f),
             fontSize = 17.sp,
             fontWeight = FontWeight.Bold
         )
