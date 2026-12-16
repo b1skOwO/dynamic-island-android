@@ -275,6 +275,8 @@ class IslandOverlayService : Service() {
         val flags = if (interactive) baseFlags else baseFlags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         if (params.flags == flags) return
         params.flags = flags
+        params.alpha = 1f
+        params.windowAnimations = 0
         try {
             windowManager?.updateViewLayout(view, params)
         } catch (e: Exception) {
@@ -295,6 +297,8 @@ class IslandOverlayService : Service() {
         val oldHeight = params.height
         params.width = widthPx
         params.height = heightPx
+        params.alpha = 1f
+        params.windowAnimations = 0
         return try {
             manager.updateViewLayout(view, params)
             Log.d(TAG, "Overlay size update: reason=$reason size=${widthPx}x${heightPx}px")
@@ -316,6 +320,8 @@ class IslandOverlayService : Service() {
         if (params.x == x && params.y == y) return
         params.x = x
         params.y = y
+        params.alpha = 1f
+        params.windowAnimations = 0
         try {
             windowManager?.updateViewLayout(view, params)
         } catch (e: Exception) {
@@ -338,6 +344,9 @@ class IslandOverlayService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
             format = PixelFormat.TRANSLUCENT
+            alpha = 1f
+            dimAmount = 0f
+            windowAnimations = 0
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             x = dpToPx(settings.offsetXDp)
             y = dpToPx(settings.offsetYDp + TOP_OFFSET_DP)

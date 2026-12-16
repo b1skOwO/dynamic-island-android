@@ -38,14 +38,15 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -320,15 +321,16 @@ fun DynamicIslandRoot(
     MaterialTheme(colorScheme = IslandColorScheme) {
         SubcomposeLayout { rootConstraints ->
             val island = subcompose("visible-island") {
-                Surface(
-                    color = IslandBlack,
-                    contentColor = TextPrimary,
-                    shape = RoundedCornerShape(28.dp),
-                    shadowElevation = 0.dp,
-                    tonalElevation = 0.dp,
+                // The opaque island body is a plain, non-animated layer outside the
+                // content crossfade. Keeping it off Material Surface and outside the
+                // transition guarantees the backdrop stays fully opaque while opening
+                // and closing instead of transiently fading with the content.
+                Box(
                     modifier = Modifier
                         .widthIn(max = panelWidth)
                         .graphicsLayer { translationX = dragX.value }
+                        .clip(RoundedCornerShape(28.dp))
+                        .background(IslandBlack)
                         .onSizeChanged { size ->
                             latestIslandSize.value = size
                             if (!contentTransition.isRunning && size.width > 0 && size.height > 0) {
@@ -392,31 +394,33 @@ fun DynamicIslandRoot(
                             }
                         }
                 ) {
-                    contentTransition.AnimatedContent(
-                        transitionSpec = {
-                            fadeIn(tween(120, delayMillis = 20)) togetherWith fadeOut(tween(90)) using
-                                SizeTransform(clip = true) { _, _ ->
-                                    spring(dampingRatio = 0.8f, stiffness = 280f)
+                    CompositionLocalProvider(LocalContentColor provides TextPrimary) {
+                        contentTransition.AnimatedContent(
+                            transitionSpec = {
+                                fadeIn(tween(120, delayMillis = 20)) togetherWith fadeOut(tween(90)) using
+                                    SizeTransform(clip = true) { _, _ ->
+                                        spring(dampingRatio = 0.8f, stiffness = 280f)
+                                    }
+                            },
+                            contentAlignment = Alignment.TopCenter
+                        ) { isExpanded ->
+                            val endpointSize = when {
+                                !contentTransition.isRunning -> IntSize.Zero
+                                isExpanded -> preparedExpandedSize
+                                else -> preparedCollapsedSize
+                            }
+                            val pinModifier = if (endpointSize.width > 0 && endpointSize.height > 0) {
+                                Modifier.requiredSize(
+                                    width = with(density) { endpointSize.width.toDp() },
+                                    height = with(density) { endpointSize.height.toDp() }
+                                )
+                            } else Modifier
+                            Box(modifier = pinModifier, contentAlignment = Alignment.TopCenter) {
+                                if (isExpanded) {
+                                    ExpandedContent(container, state, artwork, settings, panelWidth)
+                                } else {
+                                    CollapsedContent(container, state, artwork, settings)
                                 }
-                        },
-                        contentAlignment = Alignment.TopCenter
-                    ) { isExpanded ->
-                        val endpointSize = when {
-                            !contentTransition.isRunning -> IntSize.Zero
-                            isExpanded -> preparedExpandedSize
-                            else -> preparedCollapsedSize
-                        }
-                        val pinModifier = if (endpointSize.width > 0 && endpointSize.height > 0) {
-                            Modifier.requiredSize(
-                                width = with(density) { endpointSize.width.toDp() },
-                                height = with(density) { endpointSize.height.toDp() }
-                            )
-                        } else Modifier
-                        Box(modifier = pinModifier, contentAlignment = Alignment.TopCenter) {
-                            if (isExpanded) {
-                                ExpandedContent(container, state, artwork, settings, panelWidth)
-                            } else {
-                                CollapsedContent(container, state, artwork, settings)
                             }
                         }
                     }
