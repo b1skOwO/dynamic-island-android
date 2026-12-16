@@ -73,11 +73,27 @@ class LyricsTimeline private constructor(
     }
 
     companion object {
-        fun from(lyrics: Lyrics?): LyricsTimeline {
+        /**
+         * Builds a display timeline, optionally shifting every line and word by
+         * [offsetMs]. A positive offset delays the lyrics relative to playback.
+         */
+        fun from(lyrics: Lyrics?, offsetMs: Long = 0L): LyricsTimeline {
             val filtered = lyrics?.syncedLines
                 ?.asSequence()
                 ?.filterNot { it.isBackground }
                 ?.sortedBy { it.startMs }
+                ?.map { line ->
+                    if (offsetMs == 0L) line else line.copy(
+                        startMs = line.startMs + offsetMs,
+                        endMs = line.endMs + offsetMs,
+                        words = line.words.map { word ->
+                            word.copy(
+                                startMs = word.startMs + offsetMs,
+                                endMs = word.endMs + offsetMs
+                            )
+                        }
+                    )
+                }
                 ?.toList()
                 .orEmpty()
             return LyricsTimeline(filtered)

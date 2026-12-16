@@ -32,6 +32,8 @@ import jp.co.kosku.dynamicisland.lyrics.provider.PetitLyricsProvider
 import jp.co.kosku.dynamicisland.lyrics.provider.UnisonProvider
 import jp.co.kosku.dynamicisland.lyrics.provider.UrlConnectionHttpClient
 import jp.co.kosku.dynamicisland.lyrics.sync.LyricsDisplayReason
+import jp.co.kosku.dynamicisland.lyrics.sync.LyricsSyncAdjustmentCodec
+import jp.co.kosku.dynamicisland.lyrics.sync.LyricsSyncAdjustments
 import jp.co.kosku.dynamicisland.lyrics.sync.LyricsTimeline
 import jp.co.kosku.dynamicisland.lyrics.sync.LyricsVisibilityDiagnostics
 import jp.co.kosku.dynamicisland.lyrics.sync.PlaybackGate
@@ -48,6 +50,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
@@ -86,6 +89,18 @@ class AppContainer(context: Context) {
     val rateLimiter = ProviderRateLimiter(clock)
     private val lyricsHttpClient = UrlConnectionHttpClient()
     private val providerPriorityOrder = settings.state.value.providerPriority
+    private val lyricAdjustmentPrefs =
+        appContext.getSharedPreferences(LYRIC_ADJUSTMENT_PREFS, Context.MODE_PRIVATE)
+    private val syncAdjustments = LyricsSyncAdjustments(
+        initial = LyricsSyncAdjustmentCodec.decode(
+            lyricAdjustmentPrefs.getString(KEY_LYRIC_ADJUSTMENTS, null)
+        ),
+        persist = { entries ->
+            lyricAdjustmentPrefs.edit()
+                .putString(KEY_LYRIC_ADJUSTMENTS, LyricsSyncAdjustmentCodec.encode(entries))
+                .apply()
+        }
+    )
 
     val lyrics = LyricsLookupService(
         scope = scope,
@@ -99,7 +114,8 @@ class AppContainer(context: Context) {
         ),
         cache = cache,
         rateLimiter = rateLimiter,
-        providerTimeoutMs = settings.state.value.providerTimeoutMs
+        providerTimeoutMs = settings.state.value.providerTimeoutMs,
+        syncAdjustments = syncAdjustments
     )
 
     /** Current media session controller; set/cleared by IslandNotificationService. */
@@ -113,11 +129,33 @@ class AppContainer(context: Context) {
     private var headsUpJob: Job? = null
 
     private var cachedLyricsRef: Lyrics? = null
+    private var cachedTimelineOffsetMs: Long? = null
     private var cachedTimeline: LyricsTimeline? = null
 
+    private val mediaWithAdjustments: StateFlow<MediaWithAdjustments>
+    val currentLyricsOffsetMs: StateFlow<Long>
     val islandState: StateFlow<IslandUiState>
 
     init {
+        mediaWithAdjustments = combine(media, syncAdjustments.entries) { snapshot, entries ->
+            MediaWithAdjustments(
+                snapshot = snapshot,
+                lyricsOffsetMs = snapshot?.track?.identityKey
+                    ?.let { identity -> entries[identity]?.offsetMs ?: 0L }
+                    ?: 0L
+            )
+        }.stateIn(
+            scope = scope,
+            started = SharingStarted.Eagerly,
+            initialValue = MediaWithAdjustments(null, 0L)
+        )
+        currentLyricsOffsetMs = mediaWithAdjustments
+            .map { it.lyricsOffsetMs }
+            .stateIn(
+                scope = scope,
+                started = SharingStarted.Eagerly,
+                initialValue = 0L
+            )
         rateLimiter.setMinimumIntervalMs("petitlyrics", 30_000L)
         scope.launch {
             // Lyrics are a network feature: do not query providers while the user has
@@ -137,19 +175,20 @@ class AppContainer(context: Context) {
             GateSnapshot(open = open, status = status)
         }
         val mediaBundle = combine(
-            media,
+            mediaWithAdjustments,
             lyrics.state,
             gateSnapshot,
             mediaActions,
             artwork
-        ) { snapshot, lyricState, gate, actions, art ->
+        ) { mediaSync, lyricState, gate, actions, art ->
             MediaBundle(
-                snapshot = snapshot,
+                snapshot = mediaSync.snapshot,
                 lyricState = lyricState,
                 gateOpen = gate.open,
                 gateStatus = gate.status,
                 actions = actions,
-                hasArtwork = art != null
+                hasArtwork = art != null,
+                lyricsOffsetMs = mediaSync.lyricsOffsetMs
             )
         }
 
@@ -162,7 +201,9 @@ class AppContainer(context: Context) {
         ) { bundle, timerInfo, notificationItems, alert, settingsState ->
             val snapshot = bundle.snapshot
             val lyricsForTrack = LyricsVisibilityDiagnostics.matchingLyrics(snapshot, bundle.lyricState)
-            val timeline = if (settingsState.lyricsEnabled) timelineFor(lyricsForTrack) else null
+            val timeline = if (settingsState.lyricsEnabled) {
+                timelineFor(lyricsForTrack, bundle.lyricsOffsetMs)
+            } else null
             val displayReason = LyricsVisibilityDiagnostics.resolve(
                 lyricsEnabled = settingsState.lyricsEnabled,
                 snapshot = snapshot,
@@ -196,11 +237,12 @@ class AppContainer(context: Context) {
     }
 
     @Synchronized
-    private fun timelineFor(lyrics: Lyrics?): LyricsTimeline? {
+    private fun timelineFor(lyrics: Lyrics?, offsetMs: Long): LyricsTimeline? {
         if (lyrics == null) return null
-        if (cachedLyricsRef !== lyrics) {
+        if (cachedLyricsRef !== lyrics || cachedTimelineOffsetMs != offsetMs) {
             cachedLyricsRef = lyrics
-            cachedTimeline = LyricsTimeline.from(lyrics)
+            cachedTimelineOffsetMs = offsetMs
+            cachedTimeline = LyricsTimeline.from(lyrics, offsetMs)
         }
         return cachedTimeline
     }
@@ -377,6 +419,24 @@ class AppContainer(context: Context) {
         }
     }
 
+    // ---- Per-song lyric sync adjustments ----
+
+    /** Positive values delay the lyrics; the value is stored per normalized track identity. */
+    fun adjustLyricsOffset(deltaMs: Long) {
+        val identity = media.value?.track?.identityKey ?: return
+        syncAdjustments.adjustOffset(identity, deltaMs)
+    }
+
+    fun resetLyricsOffset() {
+        val identity = media.value?.track?.identityKey ?: return
+        syncAdjustments.setOffset(identity, 0L)
+    }
+
+    /** Rejects the currently displayed provider and switches to the next available one. */
+    fun rejectCurrentLyrics() {
+        lyrics.rejectCurrentProvider()
+    }
+
     /** Called by the overlay ticker; updates interpolation + playback gate. */
     @Synchronized
     fun tick() {
@@ -465,17 +525,25 @@ class AppContainer(context: Context) {
         val status: PlaybackGateStatus
     )
 
+    private data class MediaWithAdjustments(
+        val snapshot: MediaSnapshot?,
+        val lyricsOffsetMs: Long
+    )
+
     private data class MediaBundle(
         val snapshot: MediaSnapshot?,
         val lyricState: LookupState,
         val gateOpen: Boolean,
         val gateStatus: PlaybackGateStatus,
         val actions: MediaActions,
-        val hasArtwork: Boolean
+        val hasArtwork: Boolean,
+        val lyricsOffsetMs: Long
     )
 
     companion object {
         private const val TAG = "AppContainer"
         private const val MAX_CACHED_APP_ICONS = 128
+        private const val LYRIC_ADJUSTMENT_PREFS = "lyrics_sync_adjustments"
+        private const val KEY_LYRIC_ADJUSTMENTS = "adjustments"
     }
 }

@@ -87,8 +87,10 @@ import jp.co.kosku.dynamicisland.core.settings.IslandSettingsState
 import jp.co.kosku.dynamicisland.domain.model.AppNotificationItem
 import jp.co.kosku.dynamicisland.domain.model.IslandContent
 import jp.co.kosku.dynamicisland.domain.model.IslandUiState
+import jp.co.kosku.dynamicisland.lyrics.model.LookupState
 import jp.co.kosku.dynamicisland.lyrics.model.LyricsUiState
 import jp.co.kosku.dynamicisland.lyrics.model.MediaSnapshot
+import jp.co.kosku.dynamicisland.lyrics.sync.LyricsSyncAdjustments
 import jp.co.kosku.dynamicisland.lyrics.sync.PositionResolver
 import jp.co.kosku.dynamicisland.ui.lyrics.CollapsedLyricLine
 import jp.co.kosku.dynamicisland.ui.lyrics.LyricsView
@@ -905,6 +907,8 @@ private fun ExpandedMedia(
             ExpandedMediaLyrics(container, media, settings)
         }
 
+        ExpandedLyricsSyncControls(container, snapshot)
+
         ExpandedPlaybackProgress(container, snapshot, actions)
 
         Row(
@@ -951,6 +955,121 @@ private fun ExpandedMediaLyrics(
         )
     }
 }
+
+/**
+ * Expanded-island lyrics controls. Offset adjustments move every lyric line and
+ * word timestamp, are stored per normalized track identity, and are applied on
+ * the next playback. Rejecting removes the selected provider for this song and
+ * switches to the next provider (or hides lyrics when no timed result remains).
+ */
+@Composable
+private fun ExpandedLyricsSyncControls(
+    container: AppContainer,
+    snapshot: MediaSnapshot
+) {
+    val lookup by container.lyrics.state.collectAsState()
+    val found = lookup as? LookupState.Found ?: return
+    if (found.identity != snapshot.track.key || !found.lyrics.isSynced) return
+    val offsetMs by container.currentLyricsOffsetMs.collectAsState()
+    val providerId = found.providerId
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(CardColor)
+            .padding(horizontal = 8.dp, vertical = 7.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "歌詞同期",
+                color = TextSecondary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "（＋で遅らせる）",
+                color = TextMuted,
+                fontSize = 9.sp
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                text = formatLyricsOffset(offsetMs),
+                color = if (offsetMs == 0L) TextMuted else AccentBlue,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            SyncChipButton(
+                text = "−0.25秒",
+                enabled = offsetMs > LyricsSyncAdjustments.MIN_OFFSET_MS,
+                onClick = {
+                    container.adjustLyricsOffset(-LyricsSyncAdjustments.OFFSET_STEP_MS)
+                }
+            )
+            SyncChipButton(
+                text = "0に戻す",
+                enabled = offsetMs != 0L,
+                onClick = { container.resetLyricsOffset() }
+            )
+            SyncChipButton(
+                text = "+0.25秒",
+                enabled = offsetMs < LyricsSyncAdjustments.MAX_OFFSET_MS,
+                onClick = {
+                    container.adjustLyricsOffset(LyricsSyncAdjustments.OFFSET_STEP_MS)
+                }
+            )
+        }
+        SyncChipButton(
+            text = "この歌詞を却下",
+            enabled = providerId != null,
+            onClick = { container.rejectCurrentLyrics() },
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
+
+@Composable
+private fun SyncChipButton(
+    text: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .height(30.dp)
+            .clip(RoundedCornerShape(9.dp))
+            .background(if (enabled) Color(0xFF24252D) else Color(0xFF1A1C22))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            color = if (enabled) TextPrimary else TextMuted.copy(alpha = 0.55f),
+            fontSize = 11.sp,
+            maxLines = 1
+        )
+    }
+}
+
+private fun formatLyricsOffset(offsetMs: Long): String =
+    if (offsetMs == 0L) {
+        "0.00秒"
+    } else {
+        String.format(Locale.US, "%+.2f秒", offsetMs / 1000.0)
+    }
 
 @Composable
 private fun ExpandedPlaybackProgress(

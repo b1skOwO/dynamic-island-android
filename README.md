@@ -10,7 +10,7 @@
 
 - **オーバーレイ島**: `SYSTEM_ALERT_WINDOW` を使った `TYPE_APPLICATION_OVERLAY` ウィンドウを、常駐フォアグラウンドサービス（`specialUse`）から表示します。
 - **メディア表示**: `MediaSessionManager` から再生中セッションのタイトル・アーティスト・アルバム・アルバムアートを取得し、折りたたみ／展開表示します。展開時は再生/一時停止、前後スキップ、シークバーを操作できます（セッションが対応を報告している操作のみ有効）。アートワークの周囲には再生の経過時間を示す円形リングを表示し、曲開始時は空、再生に伴って進捗100%の満円まで増加します。
-- **歌詞同期**: PetitLyrics、LyricsPlus、Unison、LRCLIB、NetEaseを並列検索し、採用したタイムスタンプ付き歌詞（LRC/TTML等）を現在位置に合わせて表示します。単語タイムスタンプがある場合は段階ハイライトし、行の切り替わりは単語・CJK文字単位のstaggerで表示します。
+- **歌詞同期**: PetitLyrics、LyricsPlus、Unison、LRCLIB、NetEaseを並列検索し、採用したタイムスタンプ付き歌詞（LRC/TTML等）を現在位置に合わせて表示します。単語タイムスタンプがある場合は段階ハイライトし、行の切り替わりは単語・CJK文字単位のstaggerで表示します。展開した島内で曲ごとの同期オフセットを調整・保存でき、次回同じ曲の再生時にも適用します。現在のプロバイダーを却下して別候補へ切り替える操作にも対応し、残る同期候補がなければ歌詞表示をやめます。
 - **タイマー**: 通知の chronometer または `alarm` / `timer` / `stopwatch` カテゴリからタイマーを推定し、残り時間（または経過時間）を表示します。通知にアクションがあれば展開表示から実行できます。
 - **通知**: 通常通知のアプリアイコンを最大 4 件＋オーバーフロー件数で表示し、展開すると一覧から通知をタップして開けます。新着通知は、音楽再生中でも曲情報・歌詞を置き換えず、右側に通知元アプリのアイコンバッジを一定時間追加します。展開すると通知のアプリ名・タイトル・本文をカードで表示し、タップで開けます。通知のみの場合は、折りたたみ時にアプリ名とタイトル／本文をまとめて表示します。
 - **設定画面**: 権限状態の確認と設定ジャンプ、オーバーレイの開始/停止、表示・歌詞設定、島の横・縦位置調整、Xiaomi（MIUI / HyperOS）向けの追加設定ボタンを備えます。
@@ -52,7 +52,7 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 │   ├── lookup/                     LyricsLookupService（非同期検索の窓口）, LyricsLookupRace
 │   ├── ranking/LyricsRanker.kt     候補の整合性検証とスコアリング
 │   ├── cache/                      LyricsCache（LRU） + ProviderRateLimiter（トークンバケット）
-│   └── sync/                       PositionResolver, LyricsTimeline, PlaybackGate
+│   └── sync/                       PositionResolver, LyricsTimeline, LyricsSyncAdjustments, PlaybackGate
 ├── service/
 │   ├── IslandNotificationService.kt  NotificationListenerService。通知とメディアセッションを収集
 │   └── IslandOverlayService.kt       フォアグラウンドサービス。Compose オーバーレイを保持
@@ -87,6 +87,7 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 - **PetitLyrics**: 構造化POST APIに`lyricsType=3`で検索可能な曲ごとに1回だけ問い合わせます（曲名またはartistが正規化後に空なら送信しません）。単語同期`<wsy>`、LRC、プレーン歌詞を解析し、`duration`はミリ秒として扱います（[参照実装](https://raw.githubusercontent.com/sydlexius/canticle/main/internal/petitlyrics/client.go)）。tier 2のLSYバイナリはテキスト歌詞を組み合わせる別要求が必要なため、1要求制約により扱いません。PetitLyricsには設定でOFFにできない30秒の最低間隔も設定しています。
 - **NetEase**: 非公式の旧HTTPS検索APIで上位10件を調べ、曲名・アーティストの厳格一致と、両方の曲長がある場合は差±8秒以内で候補を絞ってから歌詞APIを呼びます。歌詞APIの`lrc.lyric`（原文）だけを使い、翻訳欄は混ぜません。
 - **トラック同一性**: 正規化したアーティスト名・タイトルで判定し、アルバム名と曲長はidentityから除外します。タイトルかアーティストが空の場合は検索しません。
+- **ユーザー補正と却下**: 展開したメディア島内の「歌詞同期」から −0.25秒 / 0に戻す / +0.25秒 を操作できます（+は歌詞を遅らせる方向、範囲は±10秒）。補正値は曲の正規化 identity 単位で SharedPreferences `lyrics_sync_adjustments` に保存し、タイムライン生成時に全行・単語時刻へ加算するため、次回同じ曲の再生時にも適用されます。「この歌詞を却下」は現在採用中のプロバイダーをその曲の対象から除外して永続化します。キャッシュ済みの次候補をランキング順で即時選択し、キャッシュになければ rejected を除いて残りのプロバイダーを再検索します。同期歌詞が得られなければ歌詞表示をやめます。
 - **検索の開始条件**: 同一キーが2秒（`settleMs`）継続した場合のみ検索します。キー変更・結果到着時に世代番号を照合し、古い曲の結果は破棄します。歌詞表示OFFまたはオーバーレイ停止中は検索を開始せず、進行中の検索も破棄します。
 - **キャッシュ**: LRU 256件（`providerId|identity`キー）。`Found`と`Miss`を保存し、`Failed`は保存しません。同期歌詞以外の結果とMissは10分で失効します。429由来のMissは30秒で失効します。
 - **レート制限**: プロバイダー別トークンバケット（burst 10、以降0.5 request/秒）。HTTP 429は当該曲で即時再試行せずMissとして扱い、`Retry-After`を受け取った場合は同じプロバイダーへの後続要求をcooldownします。PetitLyricsにはさらに30秒の最低間隔があります。cooldownとキャッシュの失効後は、同一トラックでも検索が再開され得ます。
@@ -183,6 +184,7 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 - 設定画面の横・縦スライダーで保存位置を調整できます（横 -80〜80dp、縦 0〜64dp）。横ドラッグは従来どおり最大 ±56dp の一時的な視覚効果です。
 - 展開時は中身をクロスフェードしながらspringでサイズが変わります。背景は不透明レイヤーとしてクロスフェードの外側に固定し、オーバーレイウィンドウの alpha とウィンドウアニメーションも無効化しているため、開閉中も背景の透過度は変化しません。展開・縮小やサイズ変更のアニメーション中は、透明余白が背面タップを吸わないよう島のタッチを一時的に無効化します。
 - 展開時のメディア表示にはアートワーク、曲情報、歌詞、シークバー、前後スキップ、再生/一時停止があります。再生/一時停止・スキップ・シークは、セッションが報告した対応操作に応じて有効になります。折りたたみ・展開・セカンダリ行のアートワークには、再生経過に比例する円形リング（開始時0%、終了時100%）が付きます。
+- 展開時の歌詞には同期補正UI（−0.25秒 / 0に戻す / +0.25秒）と「この歌詞を却下」ボタンが付きます。補正は曲単位で保存され、却下は次のプロバイダーへの切替または歌詞非表示につながります。
 - 展開時の通知一覧は行タップで通知を開きます（通知アクションボタンは一覧には表示しません）。
 - 待機時に「完全に隠す」が ON の場合、オーバーレイの中身は描画されません。
 
@@ -214,7 +216,7 @@ ANDROID_HOME=/path/to/Android/Sdk ANDROID_SDK_ROOT=/path/to/Android/Sdk \
 
 ### 最終確認結果
 
-- 変更後に上記コマンドを実行し、**BUILD SUCCESSFUL（exit code 0）** を確認しました。debugのJVM単体テストは **135件成功・失敗0・skip 0** です。JSON解析にはtest-scopeの`org.json`依存を使い、provider fixtureテストも実行しています。
+- 変更後に上記コマンドを実行し、**BUILD SUCCESSFUL（exit code 0）** を確認しました。debugのJVM単体テストは **142件成功・失敗0・skip 0** です。JSON解析にはtest-scopeの`org.json`依存を使い、provider fixtureテストも実行しています。
 - デバッグ APK: `app/build/outputs/apk/debug/app-debug.apk`。
 - 実機・エミュレータでのインストールや動作確認は行っていません（Xiaomi 実機は未接続）。instrumentation テストもありません。
 
@@ -253,7 +255,7 @@ LRCLIB/NetEaseの✓は同期LRC候補、—は今回確認できなかったこ
 
 ## テストカバレッジ
 
-JVM 単体テストは16ファイル・135ケースで、Androidフレームワークに依存しないロジックを対象にしています。
+JVM 単体テストは17ファイル・142ケースで、Androidフレームワークに依存しないロジックを対象にしています。
 
 | ファイル | 件数 | 対象 |
 |---|---|---|
@@ -266,8 +268,9 @@ JVM 単体テストは16ファイル・135ケースで、Androidフレームワ�
 | `lyrics/LyricsProviderTest.kt` | 10 | LRCLIB exact/search、アーティスト一致優先、逐次クエリ間隔、slow exact後のsearch、429処理 |
 | `lyrics/NewLyricsProvidersTest.kt` | 8 | LyricsPlus/Unisonのクエリ、単語・行同期、背景分離、totalDuration優先、songParts非曲長扱い、LRC/TTML、429 |
 | `lyrics/LyricsRankingTest.kt` | 12 | LCS alignment（繰り返し行を含む）、曲長、word sync、検証済みduration、provider優先度タイブレーク、全候補不一致時のフォールバック |
-| `lyrics/LyricsSyncTest.kt` | 17 | 位置補間、経過・残り時間と割合、再生速度、一時停止、歌詞行、PlaybackGate（seek時維持を含む） |
-| `lyrics/LyricsLookupTest.kt` | 27 | identity、settle、miss TTL、Found格上げ、provider別cooldown、診断履歴・採用provider、rate limiter、race、同期歌詞の採用、マークアップ除去 |
+| `lyrics/LyricsSyncTest.kt` | 18 | 位置補間、経過・残り時間と割合、再生速度、一時停止、歌詞行とユーザーオフセット、PlaybackGate（seek時維持を含む） |
+| `lyrics/LyricsLookupTest.kt` | 30 | identity、settle、miss TTL、Found格上げ、provider別cooldown、診断履歴・採用provider、rate limiter、race、同期歌詞の採用、マークアップ除去、却下と次プロバイダー切替 |
+| `lyrics/LyricsSyncAdjustmentsTest.kt` | 3 | 曲単位オフセットのクランプ・保存、却下プロバイダー蓄積、JSONコーデックの往復・破損耐性 |
 | `lyrics/LyricsTextCleanerTest.kt` | 2 | HTMLタグ除去、エンティティ復号、カンマ後スペース、単語タイミング保持 |
 | `lyrics/LyricsTrackIdentityTest.kt` | 1 | アーティスト・曲名のidentity正規化 |
 | `lyrics/LyricsVisibilityDiagnosticsTest.kt` | 6 | 歌詞表示可否の理由分類 |
@@ -276,10 +279,10 @@ JVM 単体テストは16ファイル・135ケースで、Androidフレームワ�
 
 ### テストで未カバーの範囲
 
-- Android フレームワーク層: `IslandNotificationService`、`IslandOverlayService`、`MainActivity`、通知/メディアセッション収集、`WindowManager`、`SharedPreferences`、Compose UI（`DynamicIslandComposables` のアートワーク再生経過リング、`LyricsView` の単語ハイライト／行送りstagger／マーキー描画）
+- Android フレームワーク層: `IslandNotificationService`、`IslandOverlayService`、`MainActivity`、通知/メディアセッション収集、`WindowManager`、`SharedPreferences`、Compose UI（`DynamicIslandComposables` のアートワーク再生経過リング・歌詞同期補正UI、`LyricsView` の単語ハイライト／行送りstagger／マーキー描画）
 - 5 providerのライブHTTP通信・実APIの応答変化（providerのJSON/XML/TTML解析はfixtureを使った単体テストで確認）
 - `StateCoordinator` のタイマーを含む全複合パターン、`TimerDetector` の全通知バリエーション
-- `AppContainer` の配線（歌詞機能ON/OFF・オーバーレイ実行状態による検索ゲート、キャッシュ・レート制限・設定反映を含む）
+- `AppContainer` の配線（歌詞機能ON/OFF・オーバーレイ実行状態による検索ゲート、キャッシュ・レート制限・設定反映・補正/却下のSharedPreferences永続化を含む）
 - 実機での MIUI/HyperOS 挙動、オーバーレイ表示、通知リスナー、メディアセッション、音楽アプリ再生から島表示までのend-to-end動作
 
 ---
@@ -291,6 +294,7 @@ JVM 単体テストは16ファイル・135ケースで、Androidフレームワ�
 - **優先度・timeoutの反映**: プロバイダー優先度は既定順を保存設定から読みますが、設定画面に並べ替えUIはありません。優先度は採用候補の採点が同点のときのタイブレークに使います。タイムアウトは2〜20秒で調整でき、`AppContainer`生成時に読み込むため次回起動時に反映します。キャッシュ件数の変更UIはありません。
 - **ネットワーク検索**: 5 providerは並列に走ります。優先度は候補の採点が同点のときのタイブレークです。ネットワーク不通、候補不一致、timeout時は同期歌詞なし表示（曲名・アーティスト表示）になります。
 - **プレーン歌詞は表示されない**: 同期歌詞がない場合、取得したプレーン歌詞は島に描画されません。
+- **歌詞同期の補正・却下**: 補正値と却下プロバイダーは曲の正規化 identity 単位で端末内 SharedPreferences に保存され、次回同じ曲の再生にも適用されます。補正は±10秒・0.25秒刻みです。却下を解除するUIはなく、アプリデータ消去でリセットされます。同じ正規化 identity の別リリースにも適用されます。
 - **KRC は未接続**: KRCパーサーとテストはありますが、KRCを返すプロバイダーは同梱していません。TTMLはUnisonで使用しています。
 - **一時停止中は歌詞を表示しない**: メディア情報と操作ボタンは残りますが、歌詞は再生中かつPlaybackGateが開いている間だけ表示します。
 - **タイマー検出は通知依存**: 通知の chronometer / カテゴリに依存するため、対象アプリがその形式の通知を出さない場合は検出できません。一時停止の検出、0 秒到達時の自動消去、アラームの鳴動処理は行いません。`alarm` カテゴリはカウントダウン扱いになるヒューリスティックです。

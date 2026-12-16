@@ -11,6 +11,7 @@ import jp.co.kosku.dynamicisland.lyrics.model.LookupState
 import jp.co.kosku.dynamicisland.lyrics.model.SyncedLine
 import jp.co.kosku.dynamicisland.lyrics.model.identityKey
 import jp.co.kosku.dynamicisland.lyrics.provider.LyricsProvider
+import jp.co.kosku.dynamicisland.lyrics.sync.LyricsSyncAdjustments
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -36,13 +37,15 @@ class LyricsLookupTest {
         scope: kotlinx.coroutines.test.TestScope,
         providers: List<LyricsProvider>,
         cache: LyricsCache = LyricsCache(),
-        limiter: ProviderRateLimiter = ProviderRateLimiter(testClock(scope), enabled = false)
+        limiter: ProviderRateLimiter = ProviderRateLimiter(testClock(scope), enabled = false),
+        syncAdjustments: LyricsSyncAdjustments = LyricsSyncAdjustments()
     ) = LyricsLookupService(
         scope = scope,
         clock = testClock(scope),
         providers = providers,
         cache = cache,
-        rateLimiter = limiter
+        rateLimiter = limiter,
+        syncAdjustments = syncAdjustments
     )
 
     @Test
@@ -414,6 +417,109 @@ class LyricsLookupTest {
         assertEquals("p=found:synced", diagnostic.providerSummary)
         assertNull(diagnostic.selectedProviderId)
         lookup.close()
+    }
+
+    @Test
+    fun rejectingCurrentProviderSwitchesToCachedSyncedAlternative() = runTest {
+        val adjustments = LyricsSyncAdjustments()
+        val callsA = IntArray(1)
+        val callsB = IntArray(1)
+        val a = FakeProvider("a", priority = 0, counter = callsA) {
+            found("a", lines(10_000, textPrefix = "a"))
+        }
+        val b = FakeProvider("b", priority = 1, counter = callsB) {
+            found("b", lines(10_000, textPrefix = "b"))
+        }
+        val lookup = service(this, listOf(a, b), syncAdjustments = adjustments)
+        val snap = snapshot(title = "Reject Cached Alternate", durationMs = 200_000)
+
+        lookup.update(snap)
+        advanceUntilIdle()
+        val initial = lookup.state.value as LookupState.Found
+        assertEquals("a", initial.providerId)
+
+        lookup.rejectCurrentProvider()
+
+        val switched = lookup.state.value as LookupState.Found
+        assertEquals("b", switched.providerId)
+        assertEquals("b0", switched.lyrics.syncedLines.single().text)
+        assertEquals(setOf("a"), adjustments.rejectedProviderIds(snap.track.identityKey))
+        assertEquals(1, callsA[0])
+        assertEquals(1, callsB[0])
+        lookup.close()
+    }
+
+    @Test
+    fun rejectingCurrentProviderSearchesProviderThatMissedGraceWindow() = runTest {
+        val adjustments = LyricsSyncAdjustments()
+        val callsA = IntArray(1)
+        val callsB = IntArray(1)
+        val a = FakeProvider("a", priority = 0, counter = callsA) {
+            found("a", lines(10_000, textPrefix = "a"))
+        }
+        val b = FakeProvider("b", priority = 1, counter = callsB, delayMs = 3_000L) {
+            found("b", lines(10_000, textPrefix = "b"))
+        }
+        val lookup = service(this, listOf(a, b), syncAdjustments = adjustments)
+        val snap = snapshot(title = "Reject Slow Alternate", durationMs = 200_000)
+
+        lookup.update(snap)
+        advanceUntilIdle()
+        val initial = lookup.state.value as LookupState.Found
+        assertEquals("a", initial.providerId)
+        assertEquals(1, callsA[0])
+        assertEquals(1, callsB[0])
+
+        lookup.rejectCurrentProvider()
+        assertTrue(lookup.state.value is LookupState.Searching)
+        advanceUntilIdle()
+
+        val switched = lookup.state.value as LookupState.Found
+        assertEquals("b", switched.providerId)
+        assertEquals("b0", switched.lyrics.syncedLines.single().text)
+        assertEquals(1, callsA[0])
+        assertEquals(2, callsB[0])
+        lookup.close()
+    }
+
+    @Test
+    fun rejectingLastProviderHidesLyricsAndStaysRejectedForNextPlayback() = runTest {
+        val adjustments = LyricsSyncAdjustments()
+        val calls = IntArray(1)
+        val provider = FakeProvider("only", priority = 0, counter = calls) {
+            found("only", lines(10_000))
+        }
+        val lookup = service(this, listOf(provider), syncAdjustments = adjustments)
+        val snap = snapshot(title = "Only Rejected Provider", durationMs = 200_000)
+
+        lookup.update(snap)
+        advanceUntilIdle()
+        assertTrue(lookup.state.value is LookupState.Found)
+
+        lookup.rejectCurrentProvider()
+        assertFalse(lookup.state.value is LookupState.Found)
+        advanceUntilIdle()
+        assertTrue(lookup.state.value is LookupState.NotFound)
+
+        // Updating the same identity does not retry the rejected provider.
+        advanceTimeBy(10_001L)
+        lookup.update(snap)
+        advanceUntilIdle()
+        assertEquals(1, calls[0])
+        assertTrue(lookup.state.value is LookupState.NotFound)
+        lookup.close()
+
+        // Next playback with the same adjustments also skips the rejected provider.
+        val nextCalls = IntArray(1)
+        val nextProvider = FakeProvider("only", priority = 0, counter = nextCalls) {
+            found("only", lines(10_000))
+        }
+        val nextLookup = service(this, listOf(nextProvider), syncAdjustments = adjustments)
+        nextLookup.update(snap)
+        advanceUntilIdle()
+        assertEquals(0, nextCalls[0])
+        assertTrue(nextLookup.state.value is LookupState.NotFound)
+        nextLookup.close()
     }
 
     @Test

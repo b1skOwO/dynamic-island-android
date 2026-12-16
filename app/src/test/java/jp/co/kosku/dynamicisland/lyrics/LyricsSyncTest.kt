@@ -2,6 +2,7 @@ package jp.co.kosku.dynamicisland.lyrics
 
 import jp.co.kosku.dynamicisland.lyrics.model.Lyrics
 import jp.co.kosku.dynamicisland.lyrics.model.SyncedLine
+import jp.co.kosku.dynamicisland.lyrics.model.WordSegment
 import jp.co.kosku.dynamicisland.lyrics.sync.LyricsTimeline
 import jp.co.kosku.dynamicisland.lyrics.sync.PlaybackGate
 import jp.co.kosku.dynamicisland.lyrics.sync.PlaybackGateStatus
@@ -277,6 +278,38 @@ class LyricsSyncTest {
         assertFalse(gate.update("id", 10_000, sampledAtMs = 1_000, nowMs = 1_000, isPlaying = true, playbackSpeed = 8f))
         assertFalse(gate.update("id", 18_000, sampledAtMs = 2_000, nowMs = 2_000, isPlaying = true, playbackSpeed = 8f))
         assertTrue(gate.update("id", 26_000, sampledAtMs = 3_000, nowMs = 3_000, isPlaying = true, playbackSpeed = 8f))
+    }
+
+    @Test
+    fun timelineAppliesPositiveAndNegativeUserOffsetsToLinesAndWords() {
+        val lyrics = Lyrics(
+            syncedLines = listOf(
+                SyncedLine(
+                    startMs = 10_000L,
+                    endMs = 12_000L,
+                    text = "line",
+                    words = listOf(
+                        WordSegment(10_000L, 10_500L, "li"),
+                        WordSegment(10_500L, 11_000L, "ne")
+                    )
+                )
+            )
+        )
+
+        val delayed = LyricsTimeline.from(lyrics, 500L)
+        val delayedAt = delayed.at(10_500L)
+        assertEquals("line", delayedAt.current?.text)
+        assertEquals(10_500L, delayedAt.current?.startMs)
+        assertEquals(12_500L, delayedAt.current?.endMs)
+        assertEquals(listOf(10_500L, 11_000L), delayedAt.current?.words?.map { it.startMs })
+        assertTrue(delayed.at(10_499L).isInterlude)
+
+        val advanced = LyricsTimeline.from(lyrics, -1_000L)
+        val advancedAt = advanced.at(9_000L)
+        assertEquals("line", advancedAt.current?.text)
+        assertEquals(9_000L, advancedAt.current?.startMs)
+        assertEquals(9_000L, advancedAt.current?.words?.first()?.startMs)
+        assertTrue(advanced.at(8_999L).isInterlude)
     }
 
     @Test

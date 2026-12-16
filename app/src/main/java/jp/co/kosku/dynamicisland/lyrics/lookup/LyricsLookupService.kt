@@ -11,6 +11,9 @@ import jp.co.kosku.dynamicisland.lyrics.model.LyricsTrack
 import jp.co.kosku.dynamicisland.lyrics.model.MediaSnapshot
 import jp.co.kosku.dynamicisland.lyrics.model.identityKey
 import jp.co.kosku.dynamicisland.lyrics.provider.LyricsProvider
+import jp.co.kosku.dynamicisland.lyrics.ranking.LyricsCandidate
+import jp.co.kosku.dynamicisland.lyrics.ranking.LyricsRanker
+import jp.co.kosku.dynamicisland.lyrics.sync.LyricsSyncAdjustments
 import jp.co.kosku.dynamicisland.lyrics.text.LyricsTextCleaner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -41,7 +44,8 @@ class LyricsLookupService(
     private val rateLimiter: ProviderRateLimiter,
     private val settleMs: Long = DEFAULT_SETTLE_MS,
     private val providerTimeoutMs: Long = DEFAULT_PROVIDER_TIMEOUT_MS,
-    private val race: LyricsLookupRace = LyricsLookupRace()
+    private val race: LyricsLookupRace = LyricsLookupRace(),
+    private val syncAdjustments: LyricsSyncAdjustments = LyricsSyncAdjustments()
 ) {
     private val providers = providers.sortedBy { it.priority }
     private val _state = MutableStateFlow<LookupState>(LookupState.Idle)
@@ -55,6 +59,7 @@ class LyricsLookupService(
     private var generation = 0L
     private var activeJob: Job? = null
     private var currentIdentity: String? = null
+    private var currentTrack: LyricsTrack? = null
     private var lastAttemptAtMs = Long.MIN_VALUE
     private val exhaustedRetryKeys = ConcurrentHashMap.newKeySet<Pair<String, String>>()
 
@@ -70,12 +75,14 @@ class LyricsLookupService(
         if (track.title.isBlank() || track.artist.isBlank()) {
             activeJob?.cancel(); activeJob = null
             currentIdentity = null
+            currentTrack = null
             generation += 1
             exhaustedRetryKeys.clear()
             _state.value = LookupState.NotFound(INVALID_METADATA_IDENTITY)
             return
         }
         val identity = track.identityKey
+        currentTrack = track
         if (identity == currentIdentity) {
             maybeRefreshExpired(identity, track)
             return
@@ -108,7 +115,10 @@ class LyricsLookupService(
         if (_state.value !is LookupState.NotFound && _state.value !is LookupState.Failed &&
             !((_state.value as? LookupState.Found)?.lyrics?.isSynced == false)
         ) return false
-        val cached = providers.map { it.id to cache.get(it.id, identity) }
+        val rejected = syncAdjustments.rejectedProviderIds(identity)
+        val eligible = providers.filterNot { it.id in rejected }
+        if (eligible.isEmpty()) return false
+        val cached = eligible.map { it.id to cache.get(it.id, identity) }
         if (cached.any { (_, result) -> result is FetchResult.Found && result.lyrics.isSynced }) return false
         // A still-valid negative entry is a short-lived terminal result; expired entries read as null.
         return cached.any { (providerId, result) ->
@@ -136,16 +146,23 @@ class LyricsLookupService(
         if (!isCurrent(identity, myGeneration)) return null
         val lookupStartedAtMs = clock.nowMs()
         lastAttemptAtMs = lookupStartedAtMs
-        val cached = providers.associate { it.id to cache.get(it.id, identity) }
-        val cachedSynced = cached.values.filterIsInstance<FetchResult.Found>().firstOrNull { it.lyrics.isSynced }
+        val rejected = syncAdjustments.rejectedProviderIds(identity)
+        val cached = providers.associate { provider ->
+            provider.id to if (provider.id in rejected) null else cache.get(provider.id, identity)
+        }
+        val cachedSynced = selectCachedFound(track, cached, synced = true)
         if (cachedSynced != null) {
-            publishIfCurrent(identity, myGeneration) { LookupState.Found(identity, cachedSynced.lyrics) }
+            publishIfCurrent(identity, myGeneration) {
+                LookupState.Found(identity, cachedSynced.lyrics, cachedSynced.providerId)
+            }
             return null
         }
-        val cachedPlain = cached.values.filterIsInstance<FetchResult.Found>().firstOrNull { !it.lyrics.isSynced }
+        val cachedPlain = selectCachedFound(track, cached, synced = false)
         if (cachedPlain != null) {
             // Visible as a provisional result; it does not prevent a fresh synchronized lookup.
-            publishIfCurrent(identity, myGeneration) { LookupState.Found(identity, cachedPlain.lyrics) }
+            publishIfCurrent(identity, myGeneration) {
+                LookupState.Found(identity, cachedPlain.lyrics, cachedPlain.providerId)
+            }
         }
 
         val attempts = mutableListOf<LyricsLookupRace.Attempt>()
@@ -156,6 +173,7 @@ class LyricsLookupService(
             retryAtMs.updateAndGet { current -> minOf(current, availableAt) }
         }
         for (provider in providers) {
+            if (provider.id in rejected) continue
             val existing = cached[provider.id]
             if (existing is FetchResult.Miss) {
                 val retryingRateLimitedMiss = existing.reason == LyricsCache.RATE_LIMITED_REASON &&
@@ -243,14 +261,73 @@ class LyricsLookupService(
             selectedProviderId = selected?.let(::providerIdOf)
         )
         _state.value = when {
-            best != null -> LookupState.Found(identity, best.lyrics)
-            cachedPlain != null -> LookupState.Found(identity, cachedPlain.lyrics)
+            best != null -> LookupState.Found(identity, best.lyrics, best.providerId)
+            cachedPlain != null -> LookupState.Found(identity, cachedPlain.lyrics, cachedPlain.providerId)
             retryAtMs.get() != Long.MAX_VALUE -> LookupState.Searching(identity, myGeneration)
             outcome.results.isNotEmpty() && outcome.results.all { it is FetchResult.Failed } ->
                 LookupState.Failed(identity, "AllProvidersFailed")
             else -> LookupState.NotFound(identity)
         }
         return if (best?.lyrics?.isSynced == true) null else retryAtMs.get().takeIf { it != Long.MAX_VALUE }
+    }
+
+    private fun selectCachedFound(
+        track: LyricsTrack,
+        cached: Map<String, FetchResult?>,
+        synced: Boolean
+    ): FetchResult.Found? {
+        val entries = providers.mapNotNull { provider ->
+            val found = cached[provider.id] as? FetchResult.Found ?: return@mapNotNull null
+            if (found.lyrics.isSynced != synced) return@mapNotNull null
+            LyricsCandidate(
+                providerId = provider.id,
+                priority = provider.priority,
+                lyrics = found.lyrics,
+                durationMs = found.durationMs
+            ) to found
+        }
+        if (entries.isEmpty()) return null
+        val best = LyricsRanker.selectBest(track, entries.map { it.first })
+        return entries.firstOrNull { it.first.providerId == best?.providerId }?.second
+            ?: entries.first().second
+    }
+
+    /**
+     * Rejects the provider currently being displayed for the active track and
+     * switches to the next best result. The rejection is persisted per track,
+     * so later lookups skip that provider as well. If no timed alternative is
+     * cached, the rejected lyrics are removed immediately and the remaining
+     * providers are searched without the settle delay.
+     */
+    fun rejectCurrentProvider() {
+        if (closed) return
+        val state = _state.value as? LookupState.Found ?: return
+        val identity = currentIdentity ?: return
+        val track = currentTrack ?: return
+        if (state.identity != identity) return
+        val providerId = state.providerId ?: return
+        if (!syncAdjustments.rejectProvider(identity, providerId)) return
+
+        activeJob?.cancel()
+        activeJob = null
+        generation += 1
+        val myGeneration = generation
+        exhaustedRetryKeys.clear()
+
+        val rejected = syncAdjustments.rejectedProviderIds(identity)
+        val cached = providers.associate { provider ->
+            provider.id to if (provider.id in rejected) null else cache.get(provider.id, identity)
+        }
+        val cachedSynced = selectCachedFound(track, cached, synced = true)
+        if (cachedSynced != null) {
+            _state.value = LookupState.Found(identity, cachedSynced.lyrics, cachedSynced.providerId)
+            return
+        }
+        _state.value = LookupState.Searching(identity, myGeneration)
+        lastAttemptAtMs = clock.nowMs()
+        activeJob = scope.launch {
+            performLookup(track, identity, myGeneration)
+        }
     }
 
     private suspend fun fetchWithTimeout(provider: LyricsProvider, track: LyricsTrack): FetchResult {
@@ -332,6 +409,7 @@ class LyricsLookupService(
         generation += 1
         activeJob?.cancel(); activeJob = null
         currentIdentity = null
+        currentTrack = null
         exhaustedRetryKeys.clear()
         _state.value = LookupState.Idle
     }
@@ -341,6 +419,7 @@ class LyricsLookupService(
         generation += 1
         activeJob?.cancel(); activeJob = null
         currentIdentity = null
+        currentTrack = null
         lastAttemptAtMs = Long.MIN_VALUE
         exhaustedRetryKeys.clear()
         _state.value = LookupState.Idle
@@ -349,6 +428,7 @@ class LyricsLookupService(
     private fun clear() {
         activeJob?.cancel(); activeJob = null
         currentIdentity = null
+        currentTrack = null
         generation += 1
         lastAttemptAtMs = Long.MIN_VALUE
         exhaustedRetryKeys.clear()

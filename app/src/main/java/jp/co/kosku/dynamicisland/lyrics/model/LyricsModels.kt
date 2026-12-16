@@ -56,7 +56,12 @@ sealed interface LookupState {
     data object Idle : LookupState
     data class Settling(val identity: String, val startedAtMs: Long) : LookupState
     data class Searching(val identity: String, val generation: Long) : LookupState
-    data class Found(val identity: String, val lyrics: Lyrics) : LookupState
+    data class Found(
+        val identity: String,
+        val lyrics: Lyrics,
+        /** Provider whose result was selected, when known. */
+        val providerId: String? = null
+    ) : LookupState
     data class NotFound(val identity: String) : LookupState
     data class Failed(val identity: String, val reason: String) : LookupState
 }
