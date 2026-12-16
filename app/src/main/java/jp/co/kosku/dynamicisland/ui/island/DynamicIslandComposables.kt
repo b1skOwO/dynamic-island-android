@@ -1253,9 +1253,10 @@ private fun timerRemaining(timer: IslandContent.Timer, nowMs: Long): Long = when
 // ---- Shared small pieces ----
 
 /**
- * Album art with a circular remaining-time indicator. The accent arc is full at
- * the start of a track and shrinks with the remaining share of the duration; a
- * faint full ring is kept as the track when the duration is unknown or elapsed.
+ * Album art with a circular playback-progress indicator. The accent arc starts
+ * empty and fills clockwise from the top in proportion to elapsed playback,
+ * reaching a full ring at the end of the track. When the duration is unknown,
+ * only the faint track ring is shown.
  */
 @Composable
 private fun ArtworkCircle(
@@ -1265,7 +1266,7 @@ private fun ArtworkCircle(
     size: Dp
 ) {
     val nowMs by container.nowElapsedMs.collectAsState()
-    val remainingFraction = PositionResolver.remainingFraction(snapshot, nowMs)
+    val elapsedFraction = PositionResolver.elapsedFraction(snapshot, nowMs)
     val stroke = (size * 0.08f).coerceIn(1.5.dp, 3.dp)
     val gap = (size * 0.055f).coerceIn(1.dp, 2.dp)
     val outerSize = size + (stroke + gap) * 2f
@@ -1290,7 +1291,7 @@ private fun ArtworkCircle(
                 center = center,
                 style = Stroke(width = strokePx)
             )
-            val sweep = remainingFraction.coerceIn(0f, 1f) * 360f
+            val sweep = elapsedFraction.coerceIn(0f, 1f) * 360f
             when {
                 sweep >= FULL_ARC_SWEEP -> drawCircle(
                     color = AccentBlue,

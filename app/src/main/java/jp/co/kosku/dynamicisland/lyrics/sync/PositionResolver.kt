@@ -37,4 +37,14 @@ object PositionResolver {
             .toFloat()
             .coerceIn(0f, 1f)
     }
+
+    /** Elapsed share of the track: 0 at the start, 1 at the end (or when duration is unknown). */
+    fun elapsedFraction(snapshot: MediaSnapshot, nowMs: Long): Float {
+        val duration = snapshot.durationMs
+        if (duration <= 0L) return 0f
+        val position = resolve(snapshot, nowMs).coerceIn(0L, duration)
+        return (position.toDouble() / duration.toDouble())
+            .toFloat()
+            .coerceIn(0f, 1f)
+    }
 }
