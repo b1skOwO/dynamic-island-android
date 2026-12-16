@@ -16,8 +16,9 @@ data class IslandSettingsState(
     val maxVisibleLines: Int = 3,
     val fontSizeSp: Int = 12,
     val headsUpDurationMs: Long = 3_000L,
-    val offsetXDp: Int = 0,
-    val offsetYDp: Int = 8,
+    /** Absolute island window anchor: x relative to horizontal center, y from top. */
+    val islandXDp: Int = 0,
+    val islandYDp: Int = 14,
     val hideWhenSelectedAppOpen: Boolean = false,
     val hiddenAppPackages: Set<String> = emptySet()
 )
@@ -33,22 +34,28 @@ class IslandSettings(context: Context) {
     private val _state = MutableStateFlow(read())
     val state: StateFlow<IslandSettingsState> = _state.asStateFlow()
 
-    private fun read(): IslandSettingsState = IslandSettingsState(
-        lyricsEnabled = prefs.getBoolean(KEY_LYRICS_ENABLED, true),
-        wordSyncEnabled = prefs.getBoolean(KEY_WORD_SYNC, true),
-        hideWhenIdle = prefs.getBoolean(KEY_HIDE_WHEN_IDLE, false),
-        providerPriority = readProviderPriority(),
-        providerTimeoutMs = prefs.getLong(KEY_TIMEOUT, 15_000L).coerceIn(2_000L, 20_000L),
-        cacheSize = prefs.getInt(KEY_CACHE_SIZE, 256).coerceIn(16, 512),
-        rateLimitEnabled = prefs.getBoolean(KEY_RATE_LIMIT, true),
-        maxVisibleLines = prefs.getInt(KEY_MAX_LINES, 3).coerceIn(1, 5),
-        fontSizeSp = prefs.getInt(KEY_FONT_SIZE, 12).coerceIn(9, 20),
-        headsUpDurationMs = prefs.getLong(KEY_HEADSUP, 3_000L).coerceIn(1_000L, 8_000L),
-        offsetXDp = prefs.getInt(KEY_OFFSET_X, 0).coerceIn(-80, 80),
-        offsetYDp = prefs.getInt(KEY_OFFSET_Y, 8).coerceIn(0, 64),
-        hideWhenSelectedAppOpen = prefs.getBoolean(KEY_HIDE_WHEN_SELECTED_APP_OPEN, false),
-        hiddenAppPackages = prefs.getStringSet(KEY_HIDDEN_APP_PACKAGES, emptySet())?.toSet().orEmpty()
-    )
+    private fun read(): IslandSettingsState {
+        val legacyXDp = prefs.getInt(KEY_LEGACY_OFFSET_X, 0)
+        val legacyYDp = prefs.getInt(KEY_LEGACY_OFFSET_Y, 8) + LEGACY_TOP_OFFSET_DP
+        return IslandSettingsState(
+            lyricsEnabled = prefs.getBoolean(KEY_LYRICS_ENABLED, true),
+            wordSyncEnabled = prefs.getBoolean(KEY_WORD_SYNC, true),
+            hideWhenIdle = prefs.getBoolean(KEY_HIDE_WHEN_IDLE, false),
+            providerPriority = readProviderPriority(),
+            providerTimeoutMs = prefs.getLong(KEY_TIMEOUT, 15_000L).coerceIn(2_000L, 20_000L),
+            cacheSize = prefs.getInt(KEY_CACHE_SIZE, 256).coerceIn(16, 512),
+            rateLimitEnabled = prefs.getBoolean(KEY_RATE_LIMIT, true),
+            maxVisibleLines = prefs.getInt(KEY_MAX_LINES, 3).coerceIn(1, 5),
+            fontSizeSp = prefs.getInt(KEY_FONT_SIZE, 12).coerceIn(9, 20),
+            headsUpDurationMs = prefs.getLong(KEY_HEADSUP, 3_000L).coerceIn(1_000L, 8_000L),
+            islandXDp = prefs.getInt(KEY_ISLAND_X, legacyXDp)
+                .coerceIn(-MAX_ISLAND_COORDINATE_DP, MAX_ISLAND_COORDINATE_DP),
+            islandYDp = prefs.getInt(KEY_ISLAND_Y, legacyYDp)
+                .coerceIn(0, MAX_ISLAND_COORDINATE_DP),
+            hideWhenSelectedAppOpen = prefs.getBoolean(KEY_HIDE_WHEN_SELECTED_APP_OPEN, false),
+            hiddenAppPackages = prefs.getStringSet(KEY_HIDDEN_APP_PACKAGES, emptySet())?.toSet().orEmpty()
+        )
+    }
 
     fun setLyricsEnabled(enabled: Boolean) = update { it.copy(lyricsEnabled = enabled) }
     fun setWordSyncEnabled(enabled: Boolean) = update { it.copy(wordSyncEnabled = enabled) }
@@ -62,8 +69,15 @@ class IslandSettings(context: Context) {
     fun setMaxVisibleLines(value: Int) = update { it.copy(maxVisibleLines = value.coerceIn(1, 5)) }
     fun setFontSizeSp(value: Int) = update { it.copy(fontSizeSp = value.coerceIn(9, 20)) }
     fun setHeadsUpDurationMs(value: Long) = update { it.copy(headsUpDurationMs = value.coerceIn(1_000L, 8_000L)) }
-    fun setOffsetXDp(value: Int) = update { it.copy(offsetXDp = value.coerceIn(-80, 80)) }
-    fun setOffsetYDp(value: Int) = update { it.copy(offsetYDp = value.coerceIn(0, 64)) }
+
+    /** Persists the island's window anchor after a long-press drag. */
+    fun setIslandPosition(xDp: Int, yDp: Int) = update {
+        it.copy(
+            islandXDp = xDp.coerceIn(-MAX_ISLAND_COORDINATE_DP, MAX_ISLAND_COORDINATE_DP),
+            islandYDp = yDp.coerceIn(0, MAX_ISLAND_COORDINATE_DP)
+        )
+    }
+
     fun setHideWhenSelectedAppOpen(enabled: Boolean) = update { it.copy(hideWhenSelectedAppOpen = enabled) }
     fun setHiddenAppPackages(packages: Set<String>) = update { it.copy(hiddenAppPackages = packages.toSet()) }
 
@@ -94,8 +108,8 @@ class IslandSettings(context: Context) {
             .putInt(KEY_MAX_LINES, next.maxVisibleLines)
             .putInt(KEY_FONT_SIZE, next.fontSizeSp)
             .putLong(KEY_HEADSUP, next.headsUpDurationMs)
-            .putInt(KEY_OFFSET_X, next.offsetXDp)
-            .putInt(KEY_OFFSET_Y, next.offsetYDp)
+            .putInt(KEY_ISLAND_X, next.islandXDp)
+            .putInt(KEY_ISLAND_Y, next.islandYDp)
             .putBoolean(KEY_HIDE_WHEN_SELECTED_APP_OPEN, next.hideWhenSelectedAppOpen)
             .putStringSet(KEY_HIDDEN_APP_PACKAGES, next.hiddenAppPackages.toSet())
             .apply()
@@ -117,8 +131,13 @@ class IslandSettings(context: Context) {
         private const val KEY_MAX_LINES = "max_lines"
         private const val KEY_FONT_SIZE = "font_size"
         private const val KEY_HEADSUP = "headsup_duration"
-        private const val KEY_OFFSET_X = "offset_x"
-        private const val KEY_OFFSET_Y = "offset_y"
+        private const val KEY_ISLAND_X = "island_x"
+        private const val KEY_ISLAND_Y = "island_y"
+        // Old settings-based position: x relative to center, y from top + 6dp offset.
+        private const val KEY_LEGACY_OFFSET_X = "offset_x"
+        private const val KEY_LEGACY_OFFSET_Y = "offset_y"
+        private const val LEGACY_TOP_OFFSET_DP = 6
+        private const val MAX_ISLAND_COORDINATE_DP = 10_000
         private const val KEY_HIDE_WHEN_SELECTED_APP_OPEN = "hide_when_selected_app_open"
         private const val KEY_HIDDEN_APP_PACKAGES = "hidden_app_packages"
     }

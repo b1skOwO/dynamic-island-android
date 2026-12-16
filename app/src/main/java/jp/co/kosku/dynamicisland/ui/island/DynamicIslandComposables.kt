@@ -6,7 +6,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.updateTransition
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -19,7 +18,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -52,7 +50,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameMillis
@@ -68,7 +65,6 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.layout.onSizeChanged
@@ -96,7 +92,6 @@ import jp.co.kosku.dynamicisland.ui.lyrics.CollapsedLyricLine
 import jp.co.kosku.dynamicisland.ui.lyrics.LyricsView
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 import java.util.Locale
 
 private val IslandBlack = Color(0xFF050507)
@@ -315,9 +310,6 @@ fun DynamicIslandRoot(
         minHeight = 0,
         maxHeight = screenHeightPx
     )
-    val maxDragPx = with(density) { 56.dp.toPx() }
-    val dragX = remember { Animatable(0f) }
-    val scope = rememberCoroutineScope()
     val interactionSource = remember { MutableInteractionSource() }
 
     MaterialTheme(colorScheme = IslandColorScheme) {
@@ -330,7 +322,6 @@ fun DynamicIslandRoot(
                 Box(
                     modifier = Modifier
                         .widthIn(max = panelWidth)
-                        .graphicsLayer { translationX = dragX.value }
                         .clip(RoundedCornerShape(28.dp))
                         .background(IslandBlack)
                         .onSizeChanged { size ->
@@ -344,28 +335,6 @@ fun DynamicIslandRoot(
                                         measuredStableRevision++
                                     }
                                 }
-                            }
-                        }
-                        .pointerInput(canExpand) {
-                            if (!canExpand) return@pointerInput
-                            detectHorizontalDragGestures(
-                                onDragEnd = {
-                                    scope.launch {
-                                        dragX.animateTo(
-                                            targetValue = 0f,
-                                            animationSpec = spring(dampingRatio = 0.55f, stiffness = 380f)
-                                        )
-                                    }
-                                },
-                                onDragCancel = {
-                                    scope.launch {
-                                        dragX.animateTo(0f, spring(dampingRatio = 0.6f, stiffness = 400f))
-                                    }
-                                }
-                            ) { change, dragAmount ->
-                                change.consume()
-                                val target = (dragX.value + dragAmount).coerceIn(-maxDragPx, maxDragPx)
-                                scope.launch { dragX.snapTo(target) }
                             }
                         }
                         .clickable(

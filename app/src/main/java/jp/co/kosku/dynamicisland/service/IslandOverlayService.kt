@@ -9,6 +9,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.os.IBinder
 import android.os.PowerManager
@@ -16,8 +17,13 @@ import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.util.Log
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.FrameLayout
 import androidx.compose.ui.platform.ComposeView
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -43,6 +49,7 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /**
  * Persistent foreground service that hosts the island Compose UI in a
@@ -59,7 +66,14 @@ class IslandOverlayService : Service() {
 
     private var lifecycleOwner: OverlayLifecycleOwner? = null
     private var composeView: ComposeView? = null
+    private var overlayRootView: IslandOverlayDragView? = null
     private var overlayParams: WindowManager.LayoutParams? = null
+    private var islandDragging = false
+    private var dragStartRawX = 0f
+    private var dragStartRawY = 0f
+    private var dragOriginX = 0
+    private var dragOriginY = 0
+    private var dragMoved = false
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var settingsJob: Job? = null
     private var stateJob: Job? = null
@@ -74,6 +88,11 @@ class IslandOverlayService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyStoredPosition(container.settings.state.value)
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
@@ -135,7 +154,7 @@ class IslandOverlayService : Service() {
             return
         }
         val owner = OverlayLifecycleOwner().apply { create() }
-        val view = ComposeView(this).apply {
+        val compose = ComposeView(this).apply {
             // Compose requires all three owners before the view is attached.
             setViewTreeLifecycleOwner(owner)
             setViewTreeViewModelStoreOwner(owner)
@@ -153,16 +172,31 @@ class IslandOverlayService : Service() {
                 )
             }
         }
+        val root = IslandOverlayDragView(
+            context = this,
+            onDragStart = ::onIslandDragStart,
+            onDragMove = ::onIslandDragMove,
+            onDragFinished = ::onIslandDragFinished
+        ).apply {
+            addView(
+                compose,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
         val params = buildLayoutParams()
         try {
-            manager.addView(view, params)
+            manager.addView(root, params)
         } catch (e: Exception) {
             Log.e(TAG, "Unable to add overlay window", e)
             owner.destroy()
             stopSelf()
             return
         }
-        composeView = view
+        composeView = compose
+        overlayRootView = root
         overlayParams = params
         lifecycleOwner = owner
         owner.resume()
@@ -173,9 +207,11 @@ class IslandOverlayService : Service() {
     }
 
     private fun removeOverlay() {
-        val view = composeView
+        val view = overlayRootView
         composeView = null
+        overlayRootView = null
         overlayParams = null
+        islandDragging = false
         if (view != null) {
             try {
                 windowManager?.removeViewImmediate(view)
@@ -191,7 +227,7 @@ class IslandOverlayService : Service() {
         settingsJob?.cancel()
         settingsJob = serviceScope.launch {
             container.settings.state.collect { state ->
-                applyOffsets(state)
+                applyStoredPosition(state)
             }
         }
     }
@@ -251,7 +287,7 @@ class IslandOverlayService : Service() {
         // selected foreground app. Coroutine effects that use delay continue updating
         // PlaybackGate/timer state; recomposition resumes as soon as the overlay returns.
         if (hidden) lifecycleOwner?.pause() else lifecycleOwner?.resume()
-        val view = composeView ?: return
+        val view = overlayRootView ?: return
         if (!view.isAttachedToWindow) return
         view.visibility = if (hidden) View.GONE else View.VISIBLE
         refreshTouchability()
@@ -265,7 +301,7 @@ class IslandOverlayService : Service() {
     }
 
     private fun applyTouchability(interactive: Boolean) {
-        val view = composeView ?: return
+        val view = overlayRootView ?: return
         if (!view.isAttachedToWindow) return
         val params = overlayParams ?: return
         val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -287,7 +323,7 @@ class IslandOverlayService : Service() {
     /** Applies only endpoint/stable sizes; animation frames never call this method. */
     private fun resizeOverlayWindow(widthPx: Int, heightPx: Int, reason: String): Boolean {
         if (widthPx <= 0 || heightPx <= 0) return false
-        val view = composeView ?: return false
+        val view = overlayRootView ?: return false
         if (!view.isAttachedToWindow) return false
         val params = overlayParams ?: return false
         val manager = windowManager ?: return false
@@ -295,8 +331,17 @@ class IslandOverlayService : Service() {
 
         val oldWidth = params.width
         val oldHeight = params.height
+        val oldX = params.x
+        val oldY = params.y
         params.width = widthPx
         params.height = heightPx
+        val position = if (islandDragging) {
+            clampWindowPosition(params.x, params.y, widthPx, heightPx)
+        } else {
+            anchorWindowPosition(widthPx, heightPx)
+        }
+        params.x = position.x
+        params.y = position.y
         params.alpha = 1f
         params.windowAnimations = 0
         return try {
@@ -306,20 +351,25 @@ class IslandOverlayService : Service() {
         } catch (e: Exception) {
             params.width = oldWidth
             params.height = oldHeight
+            params.x = oldX
+            params.y = oldY
             Log.w(TAG, "Unable to resize overlay window (reason=$reason)", e)
             false
         }
     }
 
-    private fun applyOffsets(state: IslandSettingsState) {
-        val view = composeView ?: return
+    private fun applyStoredPosition(state: IslandSettingsState) {
+        if (islandDragging) return
+        val view = overlayRootView ?: return
         if (!view.isAttachedToWindow) return
         val params = overlayParams ?: return
-        val x = dpToPx(state.offsetXDp)
-        val y = dpToPx(state.offsetYDp + TOP_OFFSET_DP)
-        if (params.x == x && params.y == y) return
-        params.x = x
-        params.y = y
+        val width = params.width.takeIf { it > 0 } ?: view.width
+        val height = params.height.takeIf { it > 0 } ?: view.height
+        if (width <= 0 || height <= 0) return
+        val position = anchorWindowPosition(width, height, state)
+        if (params.x == position.x && params.y == position.y) return
+        params.x = position.x
+        params.y = position.y
         params.alpha = 1f
         params.windowAnimations = 0
         try {
@@ -329,7 +379,80 @@ class IslandOverlayService : Service() {
         }
     }
 
-    private fun dpToPx(dp: Int): Int = (dp * resources.displayMetrics.density).toInt()
+    private fun anchorWindowPosition(
+        widthPx: Int,
+        heightPx: Int,
+        state: IslandSettingsState = container.settings.state.value
+    ): IslandWindowPosition = clampWindowPosition(
+        dpToPx(state.islandXDp),
+        dpToPx(state.islandYDp),
+        widthPx,
+        heightPx
+    )
+
+    private fun clampWindowPosition(
+        xPx: Int,
+        yPx: Int,
+        widthPx: Int,
+        heightPx: Int
+    ): IslandWindowPosition {
+        val metrics = resources.displayMetrics
+        return IslandOverlayPosition.clamp(
+            x = xPx,
+            y = yPx,
+            windowWidth = widthPx,
+            windowHeight = heightPx,
+            screenWidth = metrics.widthPixels,
+            screenHeight = metrics.heightPixels
+        )
+    }
+
+    private fun onIslandDragStart(rawX: Float, rawY: Float) {
+        val params = overlayParams ?: return
+        islandDragging = true
+        dragStartRawX = rawX
+        dragStartRawY = rawY
+        dragOriginX = params.x
+        dragOriginY = params.y
+        dragMoved = false
+    }
+
+    private fun onIslandDragMove(rawX: Float, rawY: Float) {
+        if (!islandDragging) return
+        val view = overlayRootView ?: return
+        val params = overlayParams ?: return
+        val widthPx = params.width.takeIf { it > 0 } ?: view.width
+        val heightPx = params.height.takeIf { it > 0 } ?: view.height
+        val movedX = dragOriginX + (rawX - dragStartRawX).roundToInt()
+        val movedY = dragOriginY + (rawY - dragStartRawY).roundToInt()
+        val position = clampWindowPosition(movedX, movedY, widthPx, heightPx)
+        if (params.x == position.x && params.y == position.y) return
+        params.x = position.x
+        params.y = position.y
+        params.alpha = 1f
+        params.windowAnimations = 0
+        try {
+            windowManager?.updateViewLayout(view, params)
+            dragMoved = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Unable to move overlay window", e)
+        }
+    }
+
+    private fun onIslandDragFinished() {
+        if (!islandDragging) return
+        islandDragging = false
+        val params = overlayParams ?: return
+        if (!dragMoved) return
+        val density = resources.displayMetrics.density
+        container.settings.setIslandPosition(
+            (params.x / density).roundToInt(),
+            (params.y / density).roundToInt()
+        )
+    }
+
+    private fun dpToPx(dp: Int): Int =
+        (dp * resources.displayMetrics.density).roundToInt()
 
     private fun buildLayoutParams(): WindowManager.LayoutParams =
         WindowManager.LayoutParams().apply {
@@ -348,8 +471,8 @@ class IslandOverlayService : Service() {
             dimAmount = 0f
             windowAnimations = 0
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            x = dpToPx(settings.offsetXDp)
-            y = dpToPx(settings.offsetYDp + TOP_OFFSET_DP)
+            x = dpToPx(settings.islandXDp)
+            y = dpToPx(settings.islandYDp)
             layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             title = "DynamicIslandOverlay"
@@ -419,7 +542,6 @@ class IslandOverlayService : Service() {
         private const val TAG = "IslandOverlayService"
         private const val CHANNEL_ID = "island_service"
         private const val NOTIFICATION_ID = 1001
-        private const val TOP_OFFSET_DP = 6
         private const val ACTION_STOP = "jp.co.kosku.dynamicisland.action.STOP_OVERLAY"
 
         /** Starts (or re-delivers START to) the foreground overlay service. */
@@ -440,5 +562,130 @@ class IslandOverlayService : Service() {
                 Log.w(TAG, "Unable to stop overlay service", e)
             }
         }
+    }
+}
+
+/**
+ * Window root that turns a long press into an island move gesture. Normal taps
+ * and drags are forwarded to the Compose child until the long-press threshold
+ * is reached; then the child receives ACTION_CANCEL and subsequent touch
+ * events move the overlay using screen-relative raw coordinates.
+ */
+private class IslandOverlayDragView(
+    context: Context,
+    private val onDragStart: (Float, Float) -> Unit,
+    private val onDragMove: (Float, Float) -> Unit,
+    private val onDragFinished: () -> Unit
+) : FrameLayout(context) {
+
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private val longPressTimeoutMs = ViewConfiguration.getLongPressTimeout().toLong()
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
+    private var downRawX = 0f
+    private var downRawY = 0f
+    private var downEvent: MotionEvent? = null
+    private var longPressTask: Runnable? = null
+    private var dragging = false
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (dragging) {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    onDragMove(ev.rawX, ev.rawY)
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    onDragMove(ev.rawX, ev.rawY)
+                    finishDrag()
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    finishDrag()
+                    return true
+                }
+                else -> return true
+            }
+        }
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                clearLongPress()
+                recycleDownEvent()
+                activePointerId = ev.getPointerId(0)
+                downRawX = ev.rawX
+                downRawY = ev.rawY
+                downEvent = MotionEvent.obtain(ev)
+                val handled = super.dispatchTouchEvent(ev)
+                if (handled) {
+                    val task = Runnable { beginDrag() }
+                    longPressTask = task
+                    postDelayed(task, longPressTimeoutMs)
+                } else {
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                    recycleDownEvent()
+                }
+                return handled
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = ev.rawX - downRawX
+                val dy = ev.rawY - downRawY
+                if (dx * dx + dy * dy > touchSlop * touchSlop) clearLongPress()
+                return super.dispatchTouchEvent(ev)
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                clearLongPress()
+                return super.dispatchTouchEvent(ev)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                clearLongPress()
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                recycleDownEvent()
+                return super.dispatchTouchEvent(ev)
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun beginDrag() {
+        if (activePointerId == MotionEvent.INVALID_POINTER_ID || dragging) return
+        dragging = true
+        downEvent?.let { down ->
+            val cancel = MotionEvent.obtain(down)
+            cancel.action = MotionEvent.ACTION_CANCEL
+            super.dispatchTouchEvent(cancel)
+            cancel.recycle()
+        }
+        onDragStart(downRawX, downRawY)
+        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+    }
+
+    private fun finishDrag() {
+        if (!dragging) return
+        dragging = false
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        clearLongPress()
+        recycleDownEvent()
+        onDragFinished()
+    }
+
+    private fun clearLongPress() {
+        longPressTask?.let { removeCallbacks(it) }
+        longPressTask = null
+    }
+
+    private fun recycleDownEvent() {
+        downEvent?.recycle()
+        downEvent = null
+    }
+
+    override fun onDetachedFromWindow() {
+        clearLongPress()
+        if (dragging) {
+            dragging = false
+            recycleDownEvent()
+            onDragFinished()
+        } else {
+            recycleDownEvent()
+        }
+        super.onDetachedFromWindow()
     }
 }

@@ -351,21 +351,11 @@ private fun SettingsScreen(container: AppContainer) {
                         )
                     }
                 }
-                SliderRow(
-                    title = "アイランドの横位置",
-                    valueLabel = "${settings.offsetXDp} dp",
-                    value = settings.offsetXDp.toFloat(),
-                    range = -80f..80f,
-                    steps = 0,
-                    onValueChange = { container.settings.setOffsetXDp(it.toInt()) }
-                )
-                SliderRow(
-                    title = "アイランドの縦位置",
-                    valueLabel = "${settings.offsetYDp} dp",
-                    value = settings.offsetYDp.toFloat(),
-                    range = 0f..64f,
-                    steps = 0,
-                    onValueChange = { container.settings.setOffsetYDp(it.toInt()) }
+                Text(
+                    text = "島の位置は、島を長押ししてからドラッグすると画面上の好きな場所へ移動できます。位置は自動保存されます。",
+                    fontSize = 11.sp,
+                    color = TextMutedColor,
+                    lineHeight = 16.sp
                 )
                 SwitchRow(
                     title = "歌詞検索のレート制限",
