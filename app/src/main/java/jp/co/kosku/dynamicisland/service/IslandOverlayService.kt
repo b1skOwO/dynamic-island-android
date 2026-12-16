@@ -178,6 +178,11 @@ class IslandOverlayService : Service() {
             onDragMove = ::onIslandDragMove,
             onDragFinished = ::onIslandDragFinished
         ).apply {
+            // Compose resolves these owners from the window root (this container),
+            // not from the wrapped ComposeView, so the root must carry them too.
+            setViewTreeLifecycleOwner(owner)
+            setViewTreeViewModelStoreOwner(owner)
+            setViewTreeSavedStateRegistryOwner(owner)
             addView(
                 compose,
                 FrameLayout.LayoutParams(
