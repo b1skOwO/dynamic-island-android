@@ -14,7 +14,7 @@
 - **タイマー**: 通知の chronometer または `alarm` / `timer` / `stopwatch` カテゴリからタイマーを推定し、残り時間（または経過時間）を表示します。通知にアクションがあれば展開表示から実行できます。
 - **通知**: 通常通知のアプリアイコンを最大 4 件＋オーバーフロー件数で表示し、展開すると一覧から通知をタップして開けます。新着通知は、音楽再生中でも曲情報・歌詞を置き換えず、右側に通知元アプリのアイコンバッジを一定時間追加します。展開すると通知のアプリ名・タイトル・本文をカードで表示し、タップで開けます。通知のみの場合は、折りたたみ時にアプリ名とタイトル／本文をまとめて表示します。
 - **設定画面**: 権限状態の確認と設定ジャンプ、オーバーレイの開始/停止、表示・歌詞設定、Xiaomi（MIUI / HyperOS）向けの追加設定ボタンを備えます。島の位置は設定画面ではなく、島の長押し→ドラッグで変更します。
-- **選択アプリ中の非表示**: ゲームなど対象アプリを設定画面で選ぶと、そのアプリが前面にある間は島を隠します。初期状態は OFF で、対象判定には任意の「使用状況へのアクセス」が必要です。
+- **選択アプリ中の非表示**: ゲームなど対象アプリを設定画面で選ぶと、そのアプリが前面にある間は島を隠します。対象アプリの上に別アプリのポップアップが重なっている間も、対象アプリがresumedのままなら島を隠し続けます。ポップアップを閉じた後に元のアプリへ戻るための再resumeイベントが届かなくても、対象アプリが前面に残っていれば非表示を維持します。初期状態は OFF で、対象判定には任意の「使用状況へのアクセス」が必要です。
 
 通常の表示優先度は **再生中メディア > タイマー > 一時停止中メディア > 通知 > 待機** です。新着通知は再生中メディアやタイマーを置き換えず、折りたたみ時はアプリアイコンバッジとして追加表示し、展開時はセカンダリ行の通知カードで内容を確認できます。通知だけが表示対象の場合は、一定時間アプリ名とタイトル／本文を表示してから通常のアイコン一覧に戻ります。
 
@@ -40,6 +40,7 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 ├── DynamicIslandApp.kt            Application。プロセス共有の AppContainer を生成
 ├── AppContainer.kt                依存の配線、状態フロー、歌詞検索の起動、メディア操作
 ├── core/settings/IslandSettings.kt  SharedPreferences 永続化 + StateFlow
+├── core/foreground/                前面アプリのresumedアクティビティ追跡、使用状況権限
 ├── core/time/                      MonotonicClock（単調時刻の抽象）
 ├── domain/
 │   ├── StateCoordinator.kt         メディア/タイマー/通知/待機の優先度解決（純粋関数）
@@ -218,7 +219,7 @@ ANDROID_HOME=/path/to/Android/Sdk ANDROID_SDK_ROOT=/path/to/Android/Sdk \
 
 ### 最終確認結果
 
-- 変更後に上記コマンドを実行し、**BUILD SUCCESSFUL（exit code 0）** を確認しました。debugのJVM単体テストは **149件成功・失敗0・skip 0** です。JSON解析にはtest-scopeの`org.json`依存を使い、provider fixtureテストも実行しています。
+- 変更後に上記コマンドを実行し、**BUILD SUCCESSFUL（exit code 0）** を確認しました。debugのJVM単体テストは **153件成功・失敗0・skip 0** です。JSON解析にはtest-scopeの`org.json`依存を使い、provider fixtureテストも実行しています。
 - デバッグ APK: `app/build/outputs/apk/debug/app-debug.apk`。
 - 実機・エミュレータでのインストールや動作確認は行っていません（Xiaomi 実機は未接続）。instrumentation テストもありません。
 
@@ -257,11 +258,11 @@ LRCLIB/NetEaseの✓は同期LRC候補、—は今回確認できなかったこ
 
 ## テストカバレッジ
 
-JVM 単体テストは18ファイル・149ケースで、Androidフレームワークに依存しないロジックを対象にしています。
+JVM 単体テストは18ファイル・153ケースで、Androidフレームワークに依存しないロジックを対象にしています。
 
 | ファイル | 件数 | 対象 |
 |---|---|---|
-| `core/foreground/ForegroundAppTrackerTest.kt` | 8 | 前面イベントの追跡、選択アプリによる非表示判定、権限なし・検知失敗時のfail-open |
+| `core/foreground/ForegroundAppTrackerTest.kt` | 12 | resumed/PAUSED/STOPPEDのアクティビティ追跡、ポップアップ下の対象アプリ保持と復帰、同一パッケージ内の別アクティビティ、選択アプリによる非表示判定、権限なし・検知失敗時のfail-open |
 | `ui/HiddenAppsPickerDialogTest.kt` | 6 | インストール済みアプリの変換、除外・重複排除、ラベル補完、並べ替え、古い選択、選択切り替え |
 | `ui/lyrics/LyricLineMappingTest.kt` | 5 | TTMLシラブル・単語タイミングの本文への対応付け、CJK/欧文のアニメーション分割 |
 | `domain/StateCoordinatorTest.kt` | 7 | 再生中メディアとヘッドアップ、通知のセカンダリ保持、タイマー・一時停止メディアの優先順位、歌詞表示ゲート |
@@ -282,7 +283,7 @@ JVM 単体テストは18ファイル・149ケースで、Androidフレームワ�
 
 ### テストで未カバーの範囲
 
-- Android フレームワーク層: `IslandNotificationService`、`IslandOverlayService`、`MainActivity`、通知/メディアセッション収集、`WindowManager`、`SharedPreferences`、Compose UI（`DynamicIslandComposables` のアートワーク再生経過リング・歌詞同期補正UI、`LyricsView` の単語ハイライト／行送りstagger／マーキー描画）、長押しドラッグの `MotionEvent` 処理と位置の永続化
+- Android フレームワーク層: `IslandNotificationService`、`IslandOverlayService`、`MainActivity`、通知/メディアセッション収集、`UsageStatsManager` のイベント取得、`WindowManager`、`SharedPreferences`、Compose UI（`DynamicIslandComposables` のアートワーク再生経過リング・歌詞同期補正UI、`LyricsView` の単語ハイライト／行送りstagger／マーキー描画）、長押しドラッグの `MotionEvent` 処理と位置の永続化
 - 5 providerのライブHTTP通信・実APIの応答変化（providerのJSON/XML/TTML解析はfixtureを使った単体テストで確認）
 - `StateCoordinator` のタイマーを含む全複合パターン、`TimerDetector` の全通知バリエーション
 - `AppContainer` の配線（歌詞機能ON/OFF・オーバーレイ実行状態による検索ゲート、キャッシュ・レート制限・設定反映・補正/却下のSharedPreferences永続化を含む）
@@ -303,6 +304,7 @@ JVM 単体テストは18ファイル・149ケースで、Androidフレームワ�
 - **タイマー検出は通知依存**: 通知の chronometer / カテゴリに依存するため、対象アプリがその形式の通知を出さない場合は検出できません。一時停止の検出、0 秒到達時の自動消去、アラームの鳴動処理は行いません。`alarm` カテゴリはカウントダウン扱いになるヒューリスティックです。
 - **通知の新着表示**: 新着の一時表示は進行中・メディアスタイル・プログレス通知の更新では行われません。同じ通知キーの更新はタイトルまたは本文が変わった場合のみ新着として扱います。展開通知一覧には通知アクションを表示しません。再生中メディアやタイマー表示中の新着通知は折りたたみ時にアイコンバッジのみで、通知内容は展開後に確認します。
 - **アニメーション中のタップ**: 展開・縮小やサイズ変更のアニメーション中は、透明余白が背面タップを吸わないよう島へのタッチを一時的に無効化します。アニメーション完了後に再び有効になります。
+- **選択アプリ中の非表示**: `UsageStatsManager` の activity lifecycle（RESUMED / PAUSED / STOPPED）から複数のresumedアクティビティを追跡します。対象アプリの上にポップアップが重なる場合でも、対象アプリがresumedのままなら非表示を維持します。ポップアップがPAUSED/STOPPEDしても対象アプリのresumed状態が残るため、新しいresumeイベントが届かなくても非表示が継続します。UsageStatsがイベントを記録しない場合や、「使用状況へのアクセス」が未許可・失効した場合は非表示判定できず、島を表示する側に倒れます。
 - **島の位置移動**: 島の位置は長押し→ドラッグでのみ変更でき、設定画面に位置スライダーはありません。位置は曲やメディア状態と無関係に端末内へ保存されます。展開中はウィンドウが画面内に収まるよう一時的にクランプされ、縮小すると保存した位置へ戻ります。長押し後、指を動かさず離した場合は位置を変更しません。
 - **アイコン／ラベル解決**: PackageManager照会はバックグラウンドで行い、アイコンとラベルのメモリcacheはそれぞれ最大128件です。cacheは永続化しません。
 - **フォアグラウンドサービス**: 通知権限がない場合、Android 13+ では常駐通知が表示されないことがあります。MIUI の省電力設定によりサービスやリスナーが停止される可能性があります。

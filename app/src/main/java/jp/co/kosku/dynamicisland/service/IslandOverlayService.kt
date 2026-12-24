@@ -269,12 +269,13 @@ class IslandOverlayService : Service() {
                             monitor.reset()
                             applySelectedAppHidden(false)
                         } else {
-                            val foregroundPackage = monitor.poll()
+                            val foregroundState = monitor.pollSnapshot()
                             val shouldHide = shouldHideOverlay(
                                 hideWhenSelectedAppOpen = settings.hideWhenSelectedAppOpen,
                                 hasUsageAccess = true,
                                 hiddenAppPackages = selectedPackages,
-                                currentForegroundPackage = foregroundPackage
+                                currentForegroundPackage = foregroundState?.currentForegroundPackage,
+                                resumedPackages = foregroundState?.resumedPackages.orEmpty()
                             )
                             applySelectedAppHidden(shouldHide)
                         }

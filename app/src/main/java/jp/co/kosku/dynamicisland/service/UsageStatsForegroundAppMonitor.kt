@@ -3,6 +3,7 @@ package jp.co.kosku.dynamicisland.service
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
+import jp.co.kosku.dynamicisland.core.foreground.ForegroundAppSnapshot
 import jp.co.kosku.dynamicisland.core.foreground.ForegroundAppTracker
 import jp.co.kosku.dynamicisland.core.foreground.ForegroundEvent
 import kotlinx.coroutines.CancellationException
@@ -11,8 +12,10 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /**
- * Reads foreground activity transitions from UsageStatsManager and retains the
- * last known resumed package when a poll contains no new events.
+ * Reads activity lifecycle transitions from UsageStatsManager and retains the
+ * resumed activity stack when a poll contains no new events. Tracking pause and
+ * stop events lets an underlying app remain foreground when a popup activity is
+ * opened above it in multi-window mode.
  */
 class UsageStatsForegroundAppMonitor(context: Context) {
 
@@ -20,7 +23,9 @@ class UsageStatsForegroundAppMonitor(context: Context) {
     private val tracker = ForegroundAppTracker()
     private var lastQueryEndMs: Long? = null
 
-    suspend fun poll(): String? = withContext(Dispatchers.IO) {
+    suspend fun poll(): String? = pollSnapshot()?.currentForegroundPackage
+
+    suspend fun pollSnapshot(): ForegroundAppSnapshot? = withContext(Dispatchers.IO) {
         val usageStatsManager = appContext.getSystemService(UsageStatsManager::class.java)
         if (usageStatsManager == null) {
             reset()
@@ -34,23 +39,29 @@ class UsageStatsForegroundAppMonitor(context: Context) {
 
         try {
             val usageEvents = usageStatsManager.queryEvents(queryStartMs, nowMs)
-            val resumedEvents = mutableListOf<ForegroundEvent>()
+            val foregroundEvents = mutableListOf<ForegroundEvent>()
             val event = UsageEvents.Event()
             while (usageEvents.hasNextEvent()) {
                 usageEvents.getNextEvent(event)
-                if (event.eventType != UsageEvents.Event.ACTIVITY_RESUMED) continue
+                val isResumed = when (event.eventType) {
+                    UsageEvents.Event.ACTIVITY_RESUMED -> true
+                    UsageEvents.Event.ACTIVITY_PAUSED,
+                    UsageEvents.Event.ACTIVITY_STOPPED -> false
+                    else -> continue
+                }
                 val packageName = event.packageName ?: continue
                 if (packageName.isBlank()) continue
-                resumedEvents += ForegroundEvent(
+                foregroundEvents += ForegroundEvent(
                     packageName = packageName,
                     timestampMs = event.timeStamp,
-                    isResumed = true
+                    isResumed = isResumed,
+                    activityClassName = event.className
                 )
             }
             ensureActive()
-            tracker.consume(resumedEvents)
+            tracker.consume(foregroundEvents)
             lastQueryEndMs = nowMs
-            tracker.currentForegroundPackage
+            tracker.snapshot()
         } catch (e: CancellationException) {
             throw e
         } catch (_: SecurityException) {

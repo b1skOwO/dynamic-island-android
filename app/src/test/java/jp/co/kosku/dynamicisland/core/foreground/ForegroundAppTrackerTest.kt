@@ -71,6 +71,104 @@ class ForegroundAppTrackerTest {
     }
 
     @Test
+    fun popupOverHiddenAppKeepsUnderlyingAppResumedAndHidesAfterPopupCloses() {
+        val selected = setOf("jp.co.kosku.game")
+        val tracker = ForegroundAppTracker()
+
+        tracker.consume(
+            listOf(
+                ForegroundEvent("jp.co.kosku.game", 100L, true),
+                ForegroundEvent("com.example.chat", 200L, true)
+            )
+        )
+
+        assertEquals("com.example.chat", tracker.currentForegroundPackage)
+        assertEquals(setOf("jp.co.kosku.game", "com.example.chat"), tracker.resumedPackages)
+        assertTrue(
+            shouldHideOverlay(
+                hideWhenSelectedAppOpen = true,
+                hasUsageAccess = true,
+                hiddenAppPackages = selected,
+                currentForegroundPackage = tracker.currentForegroundPackage,
+                resumedPackages = tracker.resumedPackages
+            )
+        )
+
+        // Closing the popup does not need a fresh resume event for the game:
+        // only the popup's pause/stop is recorded, and the underlying app remains resumed.
+        tracker.consume(listOf(ForegroundEvent("com.example.chat", 300L, false)))
+
+        assertEquals("jp.co.kosku.game", tracker.currentForegroundPackage)
+        assertEquals(setOf("jp.co.kosku.game"), tracker.resumedPackages)
+        assertTrue(
+            shouldHideOverlay(
+                hideWhenSelectedAppOpen = true,
+                hasUsageAccess = true,
+                hiddenAppPackages = selected,
+                currentForegroundPackage = tracker.currentForegroundPackage,
+                resumedPackages = tracker.resumedPackages
+            )
+        )
+    }
+
+    @Test
+    fun pausedUnderlyingAppDoesNotHideWhileAnotherAppIsForeground() {
+        val selected = setOf("jp.co.kosku.game")
+        val tracker = ForegroundAppTracker()
+
+        tracker.consume(
+            listOf(
+                ForegroundEvent("jp.co.kosku.game", 100L, true),
+                ForegroundEvent("jp.co.kosku.game", 200L, false),
+                ForegroundEvent("com.example.browser", 300L, true)
+            )
+        )
+
+        assertEquals("com.example.browser", tracker.currentForegroundPackage)
+        assertEquals(setOf("com.example.browser"), tracker.resumedPackages)
+        assertFalse(
+            shouldHideOverlay(
+                hideWhenSelectedAppOpen = true,
+                hasUsageAccess = true,
+                hiddenAppPackages = selected,
+                currentForegroundPackage = tracker.currentForegroundPackage,
+                resumedPackages = tracker.resumedPackages
+            )
+        )
+    }
+
+    @Test
+    fun pausingOneActivityKeepsAnotherActivityOfSamePackageResumed() {
+        val tracker = ForegroundAppTracker()
+
+        tracker.consume(
+            listOf(
+                ForegroundEvent("com.example.browser", 100L, true, ".MainActivity"),
+                ForegroundEvent("com.example.browser", 200L, true, ".PopupActivity"),
+                ForegroundEvent("com.example.browser", 300L, false, ".PopupActivity")
+            )
+        )
+
+        assertEquals("com.example.browser", tracker.currentForegroundPackage)
+        assertEquals(setOf("com.example.browser"), tracker.resumedPackages)
+    }
+
+    @Test
+    fun olderPauseEventInLaterPollIsIgnored() {
+        val tracker = ForegroundAppTracker()
+        tracker.consume(
+            listOf(
+                ForegroundEvent("jp.co.kosku.game", 100L, true),
+                ForegroundEvent("com.example.chat", 200L, true)
+            )
+        )
+        tracker.consume(listOf(ForegroundEvent("jp.co.kosku.game", 50L, false)))
+
+        assertEquals("com.example.chat", tracker.currentForegroundPackage)
+        assertEquals(setOf("jp.co.kosku.game", "com.example.chat"), tracker.resumedPackages)
+    }
+
+    @Test
     fun resetClearsCacheAndOrderingState() {
         val tracker = ForegroundAppTracker()
         tracker.consume(listOf(ForegroundEvent("jp.co.kosku.game", 200L, true)))
@@ -139,6 +237,34 @@ class ForegroundAppTrackerTest {
                 hasUsageAccess = true,
                 hiddenAppPackages = selected,
                 currentForegroundPackage = "jp.co.kosku.game"
+            )
+        )
+        assertTrue(
+            "a hidden app still resumed below a popup keeps the island hidden",
+            shouldHideOverlay(
+                hideWhenSelectedAppOpen = true,
+                hasUsageAccess = true,
+                hiddenAppPackages = selected,
+                currentForegroundPackage = "com.example.chat",
+                resumedPackages = setOf("jp.co.kosku.game", "com.example.chat")
+            )
+        )
+        assertTrue(
+            shouldHideOverlay(
+                hideWhenSelectedAppOpen = true,
+                hasUsageAccess = true,
+                hiddenAppPackages = selected,
+                currentForegroundPackage = null,
+                resumedPackages = selected
+            )
+        )
+        assertFalse(
+            shouldHideOverlay(
+                hideWhenSelectedAppOpen = true,
+                hasUsageAccess = true,
+                hiddenAppPackages = selected,
+                currentForegroundPackage = "com.example.chat",
+                resumedPackages = setOf("com.example.chat")
             )
         )
     }
