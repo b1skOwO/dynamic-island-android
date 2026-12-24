@@ -49,9 +49,33 @@ class LyricsSyncAdjustmentsTest {
     }
 
     @Test
+    fun providerPreferencePersistsWithOffsetAndClearsWhenRejected() {
+        val saved = mutableListOf<Map<String, LyricsSyncAdjustment>>()
+        val store = LyricsSyncAdjustments(persist = { saved += it })
+
+        store.setOffset("artist|song", 750L)
+        assertTrue(store.rememberProvider("artist|song", "lyricsplus"))
+        assertFalse(store.rememberProvider("artist|song", "lyricsplus"))
+        assertEquals("lyricsplus", store.preferredProviderId("artist|song"))
+        assertEquals(750L, store.offsetMs("artist|song"))
+
+        val reloaded = LyricsSyncAdjustments(initial = saved.last())
+        assertEquals("lyricsplus", reloaded.preferredProviderId("artist|song"))
+        assertEquals(750L, reloaded.offsetMs("artist|song"))
+        reloaded.adjustOffset("artist|song", 250L)
+        assertEquals("lyricsplus", reloaded.preferredProviderId("artist|song"))
+        assertEquals(1_000L, reloaded.offsetMs("artist|song"))
+
+        assertTrue(reloaded.rejectProvider("artist|song", "lyricsplus"))
+        assertNull(reloaded.preferredProviderId("artist|song"))
+        assertEquals(1_000L, reloaded.offsetMs("artist|song"))
+        assertTrue(reloaded.entries.value.containsKey("artist|song"))
+    }
+
+    @Test
     fun codecRoundTripsAdjustmentsAndIgnoresMalformedData() {
         val original = mapOf(
-            "artist|title" to LyricsSyncAdjustment(-750L, setOf("lyricsplus", "lrclib")),
+            "artist|title" to LyricsSyncAdjustment(-750L, setOf("lyricsplus", "lrclib"), "unison"),
             "別のartist|曲" to LyricsSyncAdjustment(0L, setOf("netease"))
         )
 

@@ -6,12 +6,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** Per-song user adjustments: lyric timing offset and rejected providers. */
+/** Per-song user adjustments: timing offset, rejected providers and the last used provider. */
 data class LyricsSyncAdjustment(
     val offsetMs: Long = 0L,
-    val rejectedProviderIds: Set<String> = emptySet()
+    val rejectedProviderIds: Set<String> = emptySet(),
+    val preferredProviderId: String? = null
 ) {
-    val isEmpty: Boolean get() = offsetMs == 0L && rejectedProviderIds.isEmpty()
+    val isEmpty: Boolean
+        get() = offsetMs == 0L && rejectedProviderIds.isEmpty() && preferredProviderId.isNullOrBlank()
 }
 
 /**
@@ -38,6 +40,9 @@ class LyricsSyncAdjustments(
     fun rejectedProviderIds(identity: String): Set<String> =
         adjustment(identity).rejectedProviderIds
 
+    fun preferredProviderId(identity: String): String? =
+        adjustment(identity).preferredProviderId
+
     fun setOffset(identity: String, offsetMs: Long): Long = synchronized(lock) {
         setOffsetLocked(identity, offsetMs)
     }
@@ -61,7 +66,25 @@ class LyricsSyncAdjustments(
         if (key.isEmpty() || provider.isEmpty()) return@synchronized false
         val current = adjustment(key)
         if (provider in current.rejectedProviderIds) return@synchronized false
-        updateLocked(key, current.copy(rejectedProviderIds = current.rejectedProviderIds + provider))
+        updateLocked(
+            key,
+            current.copy(
+                rejectedProviderIds = current.rejectedProviderIds + provider,
+                preferredProviderId = current.preferredProviderId.takeUnless { it == provider }
+            )
+        )
+        true
+    }
+
+    /** Remembers the timed provider adopted for this song so later lookups can prefer it. */
+    fun rememberProvider(identity: String, providerId: String): Boolean = synchronized(lock) {
+        val key = identity.trim()
+        val provider = providerId.trim()
+        if (key.isEmpty() || provider.isEmpty()) return@synchronized false
+        val current = adjustment(key)
+        if (provider in current.rejectedProviderIds) return@synchronized false
+        if (current.preferredProviderId == provider) return@synchronized false
+        updateLocked(key, current.copy(preferredProviderId = provider))
         true
     }
 
@@ -103,7 +126,10 @@ class LyricsSyncAdjustments(
                 adjustment.rejectedProviderIds.forEach { rawProvider ->
                     rawProvider.trim().takeIf { it.isNotEmpty() }?.let(rejected::add)
                 }
-                val value = LyricsSyncAdjustment(offset, rejected)
+                val preferred = adjustment.preferredProviderId
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() && it !in rejected }
+                val value = LyricsSyncAdjustment(offset, rejected, preferred)
                 if (!value.isEmpty) normalized[identity] = value
             }
             return normalized
@@ -123,6 +149,9 @@ object LyricsSyncAdjustmentCodec {
                 val rejected = JSONArray()
                 adjustment.rejectedProviderIds.sorted().forEach(rejected::put)
                 item.put("rejected", rejected)
+            }
+            adjustment.preferredProviderId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                item.put("preferredProviderId", it)
             }
             root.put(identity, item)
         }
@@ -146,7 +175,10 @@ object LyricsSyncAdjustmentCodec {
                         array.optString(index).trim().takeIf { it.isNotEmpty() }?.let(rejected::add)
                     }
                 }
-                val adjustment = LyricsSyncAdjustment(offset, rejected)
+                val preferred = item.optString("preferredProviderId")
+                    .trim()
+                    .takeIf { it.isNotEmpty() && it !in rejected }
+                val adjustment = LyricsSyncAdjustment(offset, rejected, preferred)
                 if (!adjustment.isEmpty) result[identity] = adjustment
             }
             result

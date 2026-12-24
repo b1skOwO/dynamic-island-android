@@ -420,6 +420,96 @@ class LyricsLookupTest {
     }
 
     @Test
+    fun selectedProviderIsRememberedAndPreferredOnNextPlayback() = runTest {
+        val adjustments = LyricsSyncAdjustments()
+        val firstCalls = IntArray(1)
+        val remembered = FakeProvider("remembered", priority = 0, counter = firstCalls) {
+            found("remembered", lines(10_000, textPrefix = "remembered"))
+        }
+        val first = service(this, listOf(remembered), syncAdjustments = adjustments)
+        val snap = snapshot(title = "Remember Provider", durationMs = 200_000)
+
+        first.update(snap)
+        advanceUntilIdle()
+        val firstFound = first.state.value as LookupState.Found
+        assertEquals("remembered", firstFound.providerId)
+        assertEquals("remembered", adjustments.preferredProviderId(snap.track.identityKey))
+        first.close()
+
+        val rememberedCalls = IntArray(1)
+        val otherCalls = IntArray(1)
+        val rememberedAgain = FakeProvider("remembered", priority = 9, counter = rememberedCalls) {
+            found("remembered", lines(10_000, textPrefix = "remembered"))
+        }
+        val other = FakeProvider("other", priority = 0, counter = otherCalls) {
+            found("other", lines(10_000, textPrefix = "other"))
+        }
+        val second = service(this, listOf(rememberedAgain, other), syncAdjustments = adjustments)
+        second.update(snap)
+        advanceUntilIdle()
+
+        val secondFound = second.state.value as LookupState.Found
+        assertEquals("remembered", secondFound.providerId)
+        assertEquals("remembered0", secondFound.lyrics.syncedLines.first().text)
+        assertEquals(1, rememberedCalls[0])
+        assertEquals(1, otherCalls[0])
+        second.close()
+    }
+
+    @Test
+    fun preferredProviderFallsBackAndMemoryMovesToReplacement() = runTest {
+        val adjustments = LyricsSyncAdjustments()
+        val snap = snapshot(title = "Preferred Failure", durationMs = 200_000)
+        val identity = snap.track.identityKey
+        adjustments.rememberProvider(identity, "preferred")
+
+        val preferred = FakeProvider("preferred", priority = 0) {
+            FetchResult.Failed("preferred", "offline")
+        }
+        val fallback = FakeProvider("fallback", priority = 1) {
+            found("fallback", lines(10_000, textPrefix = "fallback"))
+        }
+        val lookup = service(this, listOf(preferred, fallback), syncAdjustments = adjustments)
+        lookup.update(snap)
+        advanceUntilIdle()
+
+        val found = lookup.state.value as LookupState.Found
+        assertEquals("fallback", found.providerId)
+        assertEquals("fallback", adjustments.preferredProviderId(identity))
+        lookup.close()
+    }
+
+    @Test
+    fun cachedPreferredProviderWinsWithoutFetchingOnNextPlayback() = runTest {
+        val adjustments = LyricsSyncAdjustments()
+        val snap = snapshot(title = "Preferred Cache", durationMs = 200_000)
+        val identity = snap.track.identityKey
+        val cache = LyricsCache()
+        cache.put("remembered", identity, FetchResult.Found("remembered", lines(10_000, textPrefix = "remembered")))
+        cache.put("other", identity, FetchResult.Found("other", lines(10_000, textPrefix = "other")))
+        adjustments.rememberProvider(identity, "remembered")
+
+        val rememberedCalls = IntArray(1)
+        val otherCalls = IntArray(1)
+        val remembered = FakeProvider("remembered", priority = 9, counter = rememberedCalls) {
+            throw AssertionError("cache hit must not fetch the remembered provider")
+        }
+        val other = FakeProvider("other", priority = 0, counter = otherCalls) {
+            throw AssertionError("cache hit must not fetch the other provider")
+        }
+        val lookup = service(this, listOf(remembered, other), cache = cache, syncAdjustments = adjustments)
+        lookup.update(snap)
+        advanceUntilIdle()
+
+        val found = lookup.state.value as LookupState.Found
+        assertEquals("remembered", found.providerId)
+        assertEquals("remembered0", found.lyrics.syncedLines.first().text)
+        assertEquals(0, rememberedCalls[0])
+        assertEquals(0, otherCalls[0])
+        lookup.close()
+    }
+
+    @Test
     fun rejectingCurrentProviderSwitchesToCachedSyncedAlternative() = runTest {
         val adjustments = LyricsSyncAdjustments()
         val callsA = IntArray(1)
@@ -437,6 +527,7 @@ class LyricsLookupTest {
         advanceUntilIdle()
         val initial = lookup.state.value as LookupState.Found
         assertEquals("a", initial.providerId)
+        assertEquals("a", adjustments.preferredProviderId(snap.track.identityKey))
 
         lookup.rejectCurrentProvider()
 
@@ -444,6 +535,7 @@ class LyricsLookupTest {
         assertEquals("b", switched.providerId)
         assertEquals("b0", switched.lyrics.syncedLines.single().text)
         assertEquals(setOf("a"), adjustments.rejectedProviderIds(snap.track.identityKey))
+        assertEquals("b", adjustments.preferredProviderId(snap.track.identityKey))
         assertEquals(1, callsA[0])
         assertEquals(1, callsB[0])
         lookup.close()
@@ -498,6 +590,7 @@ class LyricsLookupTest {
 
         lookup.rejectCurrentProvider()
         assertFalse(lookup.state.value is LookupState.Found)
+        assertNull(adjustments.preferredProviderId(snap.track.identityKey))
         advanceUntilIdle()
         assertTrue(lookup.state.value is LookupState.NotFound)
 

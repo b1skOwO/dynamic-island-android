@@ -147,13 +147,21 @@ class LyricsLookupService(
         val lookupStartedAtMs = clock.nowMs()
         lastAttemptAtMs = lookupStartedAtMs
         val rejected = syncAdjustments.rejectedProviderIds(identity)
+        val preferredProviderId = syncAdjustments.preferredProviderId(identity)
+            ?.takeIf { it !in rejected }
         val cached = providers.associate { provider ->
             provider.id to if (provider.id in rejected) null else cache.get(provider.id, identity)
         }
-        val cachedSynced = selectCachedFound(track, cached, synced = true)
+        val cachedSynced = selectCachedFound(
+            track,
+            cached,
+            synced = true,
+            preferredProviderId = preferredProviderId
+        )
         if (cachedSynced != null) {
-            publishIfCurrent(identity, myGeneration) {
-                LookupState.Found(identity, cachedSynced.lyrics, cachedSynced.providerId)
+            if (isCurrent(identity, myGeneration)) {
+                _state.value = LookupState.Found(identity, cachedSynced.lyrics, cachedSynced.providerId)
+                rememberSelectedProvider(identity, cachedSynced)
             }
             return null
         }
@@ -252,7 +260,12 @@ class LyricsLookupService(
             }
         }
         if (!isCurrent(identity, myGeneration)) return null
-        val best = outcome.best
+        val preferredFound = preferredProviderId?.let { providerId ->
+            outcome.results
+                .filterIsInstance<FetchResult.Found>()
+                .firstOrNull { it.providerId == providerId && it.lyrics.isSynced }
+        }
+        val best = preferredFound ?: outcome.best
         val selected = best ?: cachedPlain
         recordDiagnostic(
             track = track,
@@ -268,13 +281,17 @@ class LyricsLookupService(
                 LookupState.Failed(identity, "AllProvidersFailed")
             else -> LookupState.NotFound(identity)
         }
+        if (best?.lyrics?.isSynced == true) {
+            rememberSelectedProvider(identity, best)
+        }
         return if (best?.lyrics?.isSynced == true) null else retryAtMs.get().takeIf { it != Long.MAX_VALUE }
     }
 
     private fun selectCachedFound(
         track: LyricsTrack,
         cached: Map<String, FetchResult?>,
-        synced: Boolean
+        synced: Boolean,
+        preferredProviderId: String? = null
     ): FetchResult.Found? {
         val entries = providers.mapNotNull { provider ->
             val found = cached[provider.id] as? FetchResult.Found ?: return@mapNotNull null
@@ -287,9 +304,18 @@ class LyricsLookupService(
             ) to found
         }
         if (entries.isEmpty()) return null
+        if (preferredProviderId != null) {
+            entries.firstOrNull { it.first.providerId == preferredProviderId }?.let { return it.second }
+        }
         val best = LyricsRanker.selectBest(track, entries.map { it.first })
         return entries.firstOrNull { it.first.providerId == best?.providerId }?.second
             ?: entries.first().second
+    }
+
+    private fun rememberSelectedProvider(identity: String, found: FetchResult.Found) {
+        if (found.lyrics.isSynced) {
+            syncAdjustments.rememberProvider(identity, found.providerId)
+        }
     }
 
     /**
@@ -315,12 +341,20 @@ class LyricsLookupService(
         exhaustedRetryKeys.clear()
 
         val rejected = syncAdjustments.rejectedProviderIds(identity)
+        val preferredProviderId = syncAdjustments.preferredProviderId(identity)
+            ?.takeIf { it !in rejected }
         val cached = providers.associate { provider ->
             provider.id to if (provider.id in rejected) null else cache.get(provider.id, identity)
         }
-        val cachedSynced = selectCachedFound(track, cached, synced = true)
+        val cachedSynced = selectCachedFound(
+            track,
+            cached,
+            synced = true,
+            preferredProviderId = preferredProviderId
+        )
         if (cachedSynced != null) {
             _state.value = LookupState.Found(identity, cachedSynced.lyrics, cachedSynced.providerId)
+            rememberSelectedProvider(identity, cachedSynced)
             return
         }
         _state.value = LookupState.Searching(identity, myGeneration)
