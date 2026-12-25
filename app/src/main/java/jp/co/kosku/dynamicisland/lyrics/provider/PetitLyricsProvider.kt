@@ -39,7 +39,7 @@ class PetitLyricsProvider(
         val headers = mapOf(
             "Content-Type" to "application/x-www-form-urlencoded; charset=UTF-8",
             "Accept" to "XML",
-            "User-Agent" to "DynamicIsland/1.0 (jp.co.kosku.dynamicisland; PetitLyricsProvider)"
+            "User-Agent" to "DynamicIsland/1.0.1 (jp.co.kosku.dynamicisland; PetitLyricsProvider)"
         )
         val form = mapOf(
             "clientAppId" to "p1110417",

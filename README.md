@@ -26,7 +26,7 @@
 |---|---|
 | applicationId / namespace | `jp.co.kosku.dynamicisland` |
 | minSdk / targetSdk / compileSdk | 31 / 35 / 35 |
-| バージョン | 1.0 (versionCode 1) |
+| バージョン | 1.0.1 (versionCode 2) |
 | 言語 / UI | Kotlin 2.0.21、Jetpack Compose（BOM 2024.12.01、Material3） |
 | AGP / Java | Android Gradle Plugin 8.9.2 / Java 17 |
 | 主な依存 | coroutines 1.9.0、lifecycle 2.8.7、activity-compose 1.9.3 |
@@ -221,6 +221,7 @@ ANDROID_HOME=/path/to/Android/Sdk ANDROID_SDK_ROOT=/path/to/Android/Sdk \
 
 - 変更後に上記コマンドを実行し、**BUILD SUCCESSFUL（exit code 0）** を確認しました。debugのJVM単体テストは **158件成功・失敗0・skip 0** です。JSON解析にはtest-scopeの`org.json`依存を使い、provider fixtureテストも実行しています。
 - デバッグ APK: `app/build/outputs/apk/debug/app-debug.apk`。
+- GitHub Releases: https://github.com/b1skOwO/dynamic-island-android/releases （配布APKは既存リリースと同じデバッグ署名。本番用のリリース署名設定はありません）
 - 実機・エミュレータでのインストールや動作確認は行っていません（Xiaomi 実機は未接続）。instrumentation テストもありません。
 
 ### 20曲の歌詞API比較

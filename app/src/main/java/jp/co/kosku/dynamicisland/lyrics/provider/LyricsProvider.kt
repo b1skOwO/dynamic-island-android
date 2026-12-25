@@ -52,7 +52,7 @@ data class HttpResponse(
 class UrlConnectionHttpClient(
     private val connectTimeoutMs: Int = 6_000,
     private val readTimeoutMs: Int = 15_000,
-    private val userAgent: String = "DynamicIslandAndroid/1.0 (jp.co.kosku.dynamicisland)"
+    private val userAgent: String = "DynamicIslandAndroid/1.0.1 (jp.co.kosku.dynamicisland)"
 ) : LyricsHttpClient {
     override suspend fun get(url: String, headers: Map<String, String>): HttpResponse =
         execute("GET", url, headers, null)
@@ -394,7 +394,7 @@ class LrcLibProvider(
         private var hasRequested = false
         private val headers = mapOf(
             "Accept" to "application/json",
-            "User-Agent" to "DynamicIslandAndroid/1.0 (jp.co.kosku.dynamicisland)"
+            "User-Agent" to "DynamicIslandAndroid/1.0.1 (jp.co.kosku.dynamicisland)"
         )
 
         suspend fun get(url: String): HttpResponse {
