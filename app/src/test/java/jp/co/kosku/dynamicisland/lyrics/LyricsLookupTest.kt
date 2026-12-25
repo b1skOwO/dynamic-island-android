@@ -6,6 +6,7 @@ import jp.co.kosku.dynamicisland.lyrics.cache.ProviderRateLimiter
 import jp.co.kosku.dynamicisland.lyrics.lookup.LyricsLookupRace
 import jp.co.kosku.dynamicisland.lyrics.lookup.LyricsLookupService
 import jp.co.kosku.dynamicisland.lyrics.model.FetchResult
+import jp.co.kosku.dynamicisland.lyrics.model.LyricSyncGranularity
 import jp.co.kosku.dynamicisland.lyrics.model.Lyrics
 import jp.co.kosku.dynamicisland.lyrics.model.LookupState
 import jp.co.kosku.dynamicisland.lyrics.model.SyncedLine
@@ -476,6 +477,86 @@ class LyricsLookupTest {
         val found = lookup.state.value as LookupState.Found
         assertEquals("fallback", found.providerId)
         assertEquals("fallback", adjustments.preferredProviderId(identity))
+        lookup.close()
+    }
+
+    @Test
+    fun characterSyncedProviderBeatsRememberedProviderAndIsRemembered() = runTest {
+        val adjustments = LyricsSyncAdjustments()
+        val snap = snapshot(title = "Character Sync Priority", durationMs = 200_000L)
+        val identity = snap.track.identityKey
+        adjustments.rememberProvider(identity, "remembered")
+
+        val remembered = FakeProvider("remembered", priority = 0) {
+            found("remembered", lines(10_000, 20_000))
+        }
+        val character = FakeProvider("character", priority = 1) {
+            found("character", characterSyncLyrics())
+        }
+        val lookup = service(this, listOf(remembered, character), syncAdjustments = adjustments)
+        lookup.update(snap)
+        advanceUntilIdle()
+
+        val found = lookup.state.value as LookupState.Found
+        assertEquals("character", found.providerId)
+        assertTrue(found.lyrics.hasCharacterSync)
+        assertEquals("character", adjustments.preferredProviderId(identity))
+        lookup.close()
+    }
+
+    @Test
+    fun wordSyncedProviderBeatsRememberedLineProviderAndIsRemembered() = runTest {
+        val adjustments = LyricsSyncAdjustments()
+        val snap = snapshot(title = "Word Sync Priority", durationMs = 200_000L)
+        val identity = snap.track.identityKey
+        adjustments.rememberProvider(identity, "remembered")
+
+        val remembered = FakeProvider("remembered", priority = 0) {
+            found("remembered", lines(10_000, 20_000))
+        }
+        val word = FakeProvider("word", priority = 1) {
+            found("word", wordTimedLyrics())
+        }
+        val lookup = service(this, listOf(remembered, word), syncAdjustments = adjustments)
+        lookup.update(snap)
+        advanceUntilIdle()
+
+        val found = lookup.state.value as LookupState.Found
+        assertEquals("word", found.providerId)
+        assertEquals(LyricSyncGranularity.WORD, found.lyrics.syncGranularity)
+        assertEquals("word", adjustments.preferredProviderId(identity))
+        lookup.close()
+    }
+
+    @Test
+    fun characterSyncedCachedProviderBeatsRememberedCachedProvider() = runTest {
+        val adjustments = LyricsSyncAdjustments()
+        val snap = snapshot(title = "Character Cache Priority", durationMs = 200_000L)
+        val identity = snap.track.identityKey
+        val cache = LyricsCache()
+        cache.put("remembered", identity, FetchResult.Found("remembered", lines(10_000, 20_000)))
+        cache.put("character", identity, FetchResult.Found("character", characterSyncLyrics()))
+        adjustments.rememberProvider(identity, "remembered")
+
+        val remembered = FakeProvider("remembered", priority = 0) {
+            throw AssertionError("cache hit must not fetch the remembered provider")
+        }
+        val character = FakeProvider("character", priority = 1) {
+            throw AssertionError("cache hit must not fetch the character provider")
+        }
+        val lookup = service(
+            this,
+            listOf(remembered, character),
+            cache = cache,
+            syncAdjustments = adjustments
+        )
+        lookup.update(snap)
+        advanceUntilIdle()
+
+        val found = lookup.state.value as LookupState.Found
+        assertEquals("character", found.providerId)
+        assertTrue(found.lyrics.hasCharacterSync)
+        assertEquals("character", adjustments.preferredProviderId(identity))
         lookup.close()
     }
 

@@ -1,5 +1,6 @@
 package jp.co.kosku.dynamicisland.lyrics.ranking
 
+import jp.co.kosku.dynamicisland.lyrics.model.LyricSyncGranularity
 import jp.co.kosku.dynamicisland.lyrics.model.Lyrics
 import jp.co.kosku.dynamicisland.lyrics.model.LyricsTrack
 import jp.co.kosku.dynamicisland.lyrics.model.SyncedLine
@@ -45,11 +46,15 @@ object LyricsRanker {
         val rankedPool = structurallyValid.filter { it.lyrics.isSynced }
             .ifEmpty { structurallyValid }
         val strict = rankPool(track, rankedPool, rejectMisaligned = true)
-        if (strict.isNotEmpty()) return strict
         // If every candidate was discarded only because providers disagree on line
         // timing, keep them as a best-effort fallback instead of showing no lyrics
         // even though a provider reported a timed result.
-        return rankPool(track, rankedPool, rejectMisaligned = false)
+        val ranked = if (strict.isNotEmpty()) strict else rankPool(track, rankedPool, rejectMisaligned = false)
+        if (ranked.none { it.candidate.lyrics.syncGranularity == LyricSyncGranularity.CHARACTER }) return ranked
+        // Character-level timing is the most precise karaoke source. Keep the
+        // existing score order inside each tier, but put character-synced
+        // candidates ahead of word-only and line-only candidates.
+        return ranked.sortedWith(compareBy { if (it.candidate.lyrics.hasCharacterSync) 0 else 1 })
     }
 
     private fun rankPool(
@@ -77,6 +82,7 @@ object LyricsRanker {
                 score += alignment.matchedLines.coerceAtMost(20) * 0.25
             }
             if (candidate.lyrics.hasWordSync) score += 15.0
+            if (candidate.lyrics.hasCharacterSync) score += 20.0
             if (candidate.lyrics.isSynced) score += 5.0
             // Prefer a provider-reported length when one is available. Priority is only
             // a tie-breaker here so adding providers does not distort the score range.

@@ -39,6 +39,88 @@ class LyricsRankingTest {
     }
 
     @Test
+    fun characterLevelSyncBeatsWordAndLineLevelCandidates() {
+        val track = track(durationMs = 200_000L)
+        val starts = listOf(10_000L, 20_000L)
+        val line = candidate("line-sync", priority = 0, starts = starts)
+        val word = candidate("word-sync", priority = 0, starts = starts, wordSync = true)
+        val character = LyricsCandidate(
+            providerId = "character-sync",
+            priority = 9,
+            lyrics = Lyrics(
+                syncedLines = starts.map { start ->
+                    SyncedLine(
+                        startMs = start,
+                        endMs = start + 3_000L,
+                        text = "abcd",
+                        words = "abcd".mapIndexed { index, characterText ->
+                            WordSegment(
+                                startMs = start + index * 250L,
+                                endMs = start + (index + 1) * 250L,
+                                text = characterText.toString()
+                            )
+                        }
+                    )
+                }
+            ),
+            durationMs = 200_000L
+        )
+
+        val candidates = listOf(line, word, character)
+        val ranked = LyricsRanker.rank(track, candidates)
+
+        assertEquals(3, ranked.size)
+        assertEquals("character-sync", ranked.first().candidate.providerId)
+        assertEquals("character-sync", LyricsRanker.selectBest(track, candidates)?.providerId)
+        assertTrue(character.lyrics.hasCharacterSync)
+        assertFalse(word.lyrics.hasCharacterSync)
+        assertFalse(line.lyrics.hasCharacterSync)
+    }
+
+    @Test
+    fun characterSyncRequiresMostlySingleCharacterTimedSegments() {
+        val character = Lyrics(
+            syncedLines = listOf(
+                SyncedLine(
+                    startMs = 0L,
+                    endMs = 1_000L,
+                    text = "abcd",
+                    words = listOf(
+                        WordSegment(0L, 250L, "a"),
+                        WordSegment(250L, 500L, "b"),
+                        WordSegment(500L, 750L, "c"),
+                        WordSegment(750L, 1_000L, "d")
+                    )
+                )
+            )
+        )
+        val word = Lyrics(
+            syncedLines = listOf(
+                SyncedLine(
+                    startMs = 0L,
+                    endMs = 1_000L,
+                    text = "やさしい夜",
+                    words = listOf(WordSegment(0L, 500L, "やさしい"), WordSegment(500L, 1_000L, "夜"))
+                )
+            )
+        )
+        val oneSegment = Lyrics(
+            syncedLines = listOf(
+                SyncedLine(
+                    startMs = 0L,
+                    endMs = 1_000L,
+                    text = "a",
+                    words = listOf(WordSegment(0L, 1_000L, "a"))
+                )
+            )
+        )
+
+        assertTrue(character.hasCharacterSync)
+        assertFalse(word.hasCharacterSync)
+        assertFalse(oneSegment.hasCharacterSync)
+    }
+
+    @Test
     fun candidatesWithWrongDurationOrOverrunningLyricsAreRejected() {
         val track = track(durationMs = 200_000L)
         val good = candidate("good", starts = listOf(10_000, 20_000))

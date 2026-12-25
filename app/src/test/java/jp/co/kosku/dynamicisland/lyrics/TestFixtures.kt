@@ -5,6 +5,7 @@ import jp.co.kosku.dynamicisland.lyrics.model.Lyrics
 import jp.co.kosku.dynamicisland.lyrics.model.LyricsTrack
 import jp.co.kosku.dynamicisland.lyrics.model.MediaSnapshot
 import jp.co.kosku.dynamicisland.lyrics.model.SyncedLine
+import jp.co.kosku.dynamicisland.lyrics.model.WordSegment
 import jp.co.kosku.dynamicisland.lyrics.provider.LyricsProvider
 
 fun track(
@@ -47,6 +48,44 @@ class FakeProvider(
     }
 
     val calls: Int get() = counter[0]
+}
+
+fun characterSyncLyrics(startMs: Long = 10_000L, text: String = "abcd"): Lyrics {
+    val words = text.mapIndexed { index, character ->
+        WordSegment(
+            startMs = startMs + index * 250L,
+            endMs = startMs + (index + 1) * 250L,
+            text = character.toString()
+        )
+    }
+    return Lyrics(
+        syncedLines = listOf(
+            SyncedLine(
+                startMs = startMs,
+                endMs = startMs + 4_000L,
+                text = text,
+                words = words
+            )
+        )
+    )
+}
+
+fun wordTimedLyrics(startMs: Long = 10_000L, text: String = "abcd"): Lyrics {
+    val split = text.length / 2
+    val words = listOf(
+        WordSegment(startMs, startMs + 1_000L, text.take(split)),
+        WordSegment(startMs + 1_000L, startMs + 2_000L, text.drop(split))
+    )
+    return Lyrics(
+        syncedLines = listOf(
+            SyncedLine(
+                startMs = startMs,
+                endMs = startMs + 4_000L,
+                text = text,
+                words = words
+            )
+        )
+    )
 }
 
 fun found(providerId: String, lyrics: Lyrics) = FetchResult.Found(providerId, lyrics)

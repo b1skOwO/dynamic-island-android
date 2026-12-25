@@ -25,8 +25,52 @@ data class Lyrics(
     val trackDurationMs: Long = 0L
 ) {
     val hasWordSync: Boolean get() = syncedLines.any { it.words.isNotEmpty() }
+
+    /**
+     * True when most timed, non-whitespace lyric segments cover a single code
+     * point each (for example Japanese karaoke syllables or per-letter timing).
+     * Singleton words in otherwise word-timed lyrics do not qualify.
+     */
+    val hasCharacterSync: Boolean
+        get() {
+            var segments = 0
+            var singleCharacterSegments = 0
+            for (line in syncedLines) {
+                if (line.isBackground) continue
+                for (word in line.words) {
+                    val text = word.text.trim()
+                    if (text.isEmpty()) continue
+                    segments += 1
+                    if (Character.codePointCount(text, 0, text.length) == 1) {
+                        singleCharacterSegments += 1
+                    }
+                }
+            }
+            return segments >= MIN_CHARACTER_SYNC_SEGMENTS &&
+                singleCharacterSegments * 100 >= segments * MIN_CHARACTER_SYNC_PERCENT
+        }
+
     val isSynced: Boolean get() = syncedLines.isNotEmpty()
+
+    val syncGranularity: LyricSyncGranularity
+        get() = when {
+            hasCharacterSync -> LyricSyncGranularity.CHARACTER
+            hasWordSync -> LyricSyncGranularity.WORD
+            syncedLines.isNotEmpty() -> LyricSyncGranularity.LINE
+            else -> LyricSyncGranularity.NONE
+        }
 }
+
+/** Timing detail exposed by the chosen lyric source; higher values are preferred. */
+enum class LyricSyncGranularity {
+    NONE,
+    LINE,
+    WORD,
+    CHARACTER
+}
+
+private const val MIN_CHARACTER_SYNC_SEGMENTS = 2
+private const val MIN_CHARACTER_SYNC_PERCENT = 75
 
 /** Result of a provider fetch. Miss and Failed are distinct by design. */
 sealed interface FetchResult {

@@ -265,7 +265,13 @@ class LyricsLookupService(
                 .filterIsInstance<FetchResult.Found>()
                 .firstOrNull { it.providerId == providerId && it.lyrics.isSynced }
         }
-        val best = preferredFound ?: outcome.best
+        val outcomeBest = outcome.best
+        val best = when {
+            preferredFound == null -> outcomeBest
+            outcomeBest == null -> preferredFound
+            outcomeBest.lyrics.syncGranularity > preferredFound.lyrics.syncGranularity -> outcomeBest
+            else -> preferredFound
+        }
         val selected = best ?: cachedPlain
         recordDiagnostic(
             track = track,
@@ -304,12 +310,18 @@ class LyricsLookupService(
             ) to found
         }
         if (entries.isEmpty()) return null
-        if (preferredProviderId != null) {
-            entries.firstOrNull { it.first.providerId == preferredProviderId }?.let { return it.second }
-        }
         val best = LyricsRanker.selectBest(track, entries.map { it.first })
-        return entries.firstOrNull { it.first.providerId == best?.providerId }?.second
-            ?: entries.first().second
+        val preferred = preferredProviderId?.let { providerId ->
+            entries.firstOrNull { it.first.providerId == providerId }
+        }
+        val ranked = entries.firstOrNull { it.first.providerId == best?.providerId }
+        val selected = when {
+            ranked == null -> preferred
+            preferred == null -> ranked
+            ranked.first.lyrics.syncGranularity > preferred.first.lyrics.syncGranularity -> ranked
+            else -> preferred
+        }
+        return (selected ?: entries.first()).second
     }
 
     private fun rememberSelectedProvider(identity: String, found: FetchResult.Found) {
