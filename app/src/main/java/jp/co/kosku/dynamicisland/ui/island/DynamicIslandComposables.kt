@@ -5,6 +5,7 @@ import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.updateTransition
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -1354,13 +1355,43 @@ private fun ArtworkCircle(
     size: Dp
 ) {
     val nowMs by container.nowElapsedMs.collectAsState()
+    val settings by container.settings.state.collectAsState()
+    val kickPulse by container.kickPulse.collectAsState()
     val elapsedFraction = PositionResolver.elapsedFraction(snapshot, nowMs)
     val stroke = (size * 0.08f).coerceIn(1.5.dp, 3.dp)
     val gap = (size * 0.055f).coerceIn(1.dp, 2.dp)
     val outerSize = size + (stroke + gap) * 2f
+    val localDensity = LocalDensity.current
+    val maxBounceDp = (settings.kickBounceHeightDp.toFloat() * (size.value / 56f).coerceIn(0.55f, 1f)).coerceIn(1.5f, 20f)
+    val bounceActive = settings.kickBounceEnabled && snapshot.isPlaying
+    val bounce = remember { Animatable(0f) }
+    var lastBounceSerial by remember { mutableStateOf(kickPulse.serial) }
+
+    LaunchedEffect(kickPulse.serial, bounceActive) {
+        if (!bounceActive) {
+            lastBounceSerial = kickPulse.serial
+            bounce.snapTo(0f)
+            return@LaunchedEffect
+        }
+        if (kickPulse.serial == lastBounceSerial || kickPulse.strength <= 0f) return@LaunchedEffect
+        lastBounceSerial = kickPulse.serial
+        bounce.animateTo(
+            targetValue = 0f,
+            animationSpec = spring(dampingRatio = 0.42f, stiffness = 520f),
+            initialVelocity = -maxBounceDp * KICK_BOUNCE_SPEED_PER_DP * kickPulse.strength
+        )
+    }
 
     Box(
-        modifier = Modifier.size(outerSize),
+        modifier = Modifier
+            .size(outerSize)
+            .graphicsLayer {
+                translationY = bounce.value * localDensity.density
+                val lift = (-bounce.value / maxBounceDp.coerceAtLeast(0.01f)).coerceIn(0f, 1f)
+                val scale = 1f + (KICK_BOUNCE_SCALE_PUNCH * lift)
+                scaleX = scale
+                scaleY = scale
+            },
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
@@ -1422,6 +1453,8 @@ private fun ArtworkCircle(
 }
 
 private const val FULL_ARC_SWEEP = 359.999f
+private const val KICK_BOUNCE_SPEED_PER_DP = 38f
+private const val KICK_BOUNCE_SCALE_PUNCH = 0.055f
 
 @Composable
 private fun PlaybackWaveform(

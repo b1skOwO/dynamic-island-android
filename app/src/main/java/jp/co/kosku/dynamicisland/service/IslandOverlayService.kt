@@ -122,6 +122,7 @@ class IslandOverlayService : Service() {
         selectedAppMonitorJob = null
         usageStatsMonitor?.reset()
         usageStatsMonitor = null
+        KickAudioCaptureService.stop(this)
         serviceScope.cancel()
         removeOverlay()
         container.overlayRunning.value = false

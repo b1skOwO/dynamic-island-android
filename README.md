@@ -15,6 +15,7 @@
 - **通知**: 通常通知のアプリアイコンを最大 4 件＋オーバーフロー件数で表示し、展開すると一覧から通知をタップして開けます。新着通知は、音楽再生中でも曲情報・歌詞を置き換えず、右側に通知元アプリのアイコンバッジを一定時間追加します。展開すると通知のアプリ名・タイトル・本文をカードで表示し、タップで開けます。通知のみの場合は、折りたたみ時にアプリ名とタイトル／本文をまとめて表示します。
 - **設定画面**: 権限状態の確認と設定ジャンプ、オーバーレイの開始/停止、表示・歌詞設定、Xiaomi（MIUI / HyperOS）向けの追加設定ボタンを備えます。島の位置は設定画面ではなく、島の長押し→ドラッグで変更します。
 - **選択アプリ中の非表示**: ゲームなど対象アプリを設定画面で選ぶと、そのアプリが前面にある間は島を隠します。対象アプリの上に別アプリのポップアップが重なっている間も、対象アプリがresumedのままなら島を隠し続けます。ポップアップを閉じた後に元のアプリへ戻るための再resumeイベントが届かなくても、対象アプリが前面に残っていれば非表示を維持します。初期状態は OFF で、対象判定には任意の「使用状況へのアクセス」が必要です。
+- **キック同期サムネイル**: 設定を ON にして `RECORD_AUDIO` と画面キャプチャ（`MediaProjection`）を許可すると、他アプリの再生音を `AudioPlaybackCapture` で解析し、低域のキック検出に合わせて島のアートワークを上方向へ弾ませます。検出は 40〜170Hz の帯域と適応エンベロープによるオンセット判定で、`KickDetector` の単体テストで周期キック・持続ベース・高周波の誤検出を確認しています。録音内容は保存・送信しません。
 
 通常の表示優先度は **再生中メディア > タイマー > 一時停止中メディア > 通知 > 待機** です。新着通知は再生中メディアやタイマーを置き換えず、折りたたみ時はアプリアイコンバッジとして追加表示し、展開時はセカンダリ行の通知カードで内容を確認できます。通知だけが表示対象の場合は、一定時間アプリ名とタイトル／本文を表示してから通常のアイコン一覧に戻ります。
 
@@ -26,7 +27,7 @@
 |---|---|
 | applicationId / namespace | `jp.co.kosku.dynamicisland` |
 | minSdk / targetSdk / compileSdk | 31 / 35 / 35 |
-| バージョン | 1.0.1 (versionCode 2) |
+| バージョン | 1.0.2 (versionCode 3) |
 | 言語 / UI | Kotlin 2.0.21、Jetpack Compose（BOM 2024.12.01、Material3） |
 | AGP / Java | Android Gradle Plugin 8.9.2 / Java 17 |
 | 主な依存 | coroutines 1.9.0、lifecycle 2.8.7、activity-compose 1.9.3 |
@@ -42,6 +43,8 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 ├── core/settings/IslandSettings.kt  SharedPreferences 永続化 + StateFlow
 ├── core/foreground/                前面アプリのresumedアクティビティ追跡、使用状況権限
 ├── core/time/                      MonotonicClock（単調時刻の抽象）
+├── audio/
+│   └── KickDetector.kt             再生音PCMからのキックオンセット検出とKickPulseモデル
 ├── domain/
 │   ├── StateCoordinator.kt         メディア/タイマー/通知/待機の優先度解決（純粋関数）
 │   ├── TimerDetector.kt            通知からのタイマー推定（純粋関数）
@@ -57,6 +60,7 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 ├── service/
 │   ├── IslandNotificationService.kt  NotificationListenerService。通知とメディアセッションを収集
 │   ├── IslandOverlayService.kt       フォアグラウンドサービス。Compose オーバーレイと長押しドラッグを保持
+│   ├── KickAudioCaptureService.kt    MediaProjection の再生音キャプチャとキック検出スレッド
 │   └── IslandOverlayPosition.kt      島ウィンドウ位置の画面内クランプ（純粋関数）
 └── ui/
     ├── MainActivity.kt             権限確認・設定画面（Compose）
@@ -118,6 +122,8 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 |---|---|
 | `SYSTEM_ALERT_WINDOW` | 他アプリの上に島を表示 |
 | `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_SPECIAL_USE` | 常駐オーバーレイサービス（`specialUse`、サブタイプ説明を manifest に記載） |
+| `FOREGROUND_SERVICE_MEDIA_PROJECTION` | 任意のキック同期機能で再生音キャプチャサービス（`mediaProjection`）を実行 |
+| `RECORD_AUDIO` | 任意のキック同期機能で `AudioPlaybackCapture` の `AudioRecord` を利用 |
 | `POST_NOTIFICATIONS` | Android 13+ で常駐通知を表示 |
 | `INTERNET` | PetitLyrics、LyricsPlus、Unison、LRCLIB、NetEaseからの歌詞取得 |
 | `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | バッテリー最適化の除外をユーザーに依頼 |
@@ -136,6 +142,7 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 4. 必要に応じて「常駐通知の表示権限を許可 (Android 13+)」から `POST_NOTIFICATIONS` を許可します。
 5. 「オーバーレイを開始」（またはスイッチ）を押します。オーバーレイ権限や通知アクセスが未許可の場合、開始ボタンは該当する設定画面を開きます。両方許可済みならフォアグラウンドサービスが開始されます。
 6. 選択アプリ中の非表示を使う場合は、設定で「選択したアプリを開いている間は隠す」を ON にして対象を選びます。表示される「使用状況へのアクセス」カードからシステム設定を開いて許可してください。許可がない／失効した場合や検知に失敗した場合は、島を表示する側に倒します。
+7. キック同期サムネイルを使う場合は、設定の「キックでサムネイルを弾ませる」を ON にし、表示されるボタンから `RECORD_AUDIO` と画面キャプチャを許可します。許可後は「音声キャプチャ実行中」と表示され、オーバーレイ停止時にキャプチャも停止します。次回オーバーレイ開始後は再度ボタンから許可が必要です。
 
 サービスは `START_STICKY` で動作し、終了時にフォアグラウンド通知とオーバーレイビューを除去します。設定画面の「オーバーレイを停止」またはスイッチで停止できます。
 
@@ -173,6 +180,9 @@ app/src/main/java/jp/co/kosku/dynamicisland/
 | 歌詞の最大表示行数 | 3 行 | 1〜5 行 | 即時 |
 | 歌詞フォントサイズ | 12sp | 9〜20sp | 即時 |
 | 新着通知の展開時間 | 3 秒 | 1〜8 秒 | 即時 |
+| キックでサムネイルを弾ませる | OFF | ON/OFF | 即時（ON 時は録音権限と画面キャプチャ許可が必要） |
+| 弾む高さ | 6dp | 2〜14dp | 即時 |
+| キック感度 | 1.00 | 0.50〜2.00 | 即時 |
 | キャッシュ件数 | 256 件 | 16〜512（保存値の補正範囲） | 設定画面に UI なし。`AppContainer` 生成時に読み込み |
 | プロバイダー優先度 | `petitlyrics`, `lyricsplus`, `unison`, `lrclib`, `netease` | 5 providerの並べ替え | 設定画面にUIなし。保存設定に反映され、次回プロセス起動時に読み込み。旧既定順は新既定順へ移行 |
 
@@ -219,7 +229,7 @@ ANDROID_HOME=/path/to/Android/Sdk ANDROID_SDK_ROOT=/path/to/Android/Sdk \
 
 ### 最終確認結果
 
-- 変更後に上記コマンドを実行し、**BUILD SUCCESSFUL（exit code 0）** を確認しました。debugのJVM単体テストは **158件成功・失敗0・skip 0** です。JSON解析にはtest-scopeの`org.json`依存を使い、provider fixtureテストも実行しています。
+- 変更後に上記コマンドを実行し、**BUILD SUCCESSFUL（exit code 0）** を確認しました。debugのJVM単体テストは **163件成功・失敗0・skip 0** です。JSON解析にはtest-scopeの`org.json`依存を使い、provider fixtureテストも実行しています。
 - デバッグ APK: `app/build/outputs/apk/debug/app-debug.apk`。
 - GitHub Releases: https://github.com/b1skOwO/dynamic-island-android/releases （配布APKは既存リリースと同じデバッグ署名。本番用のリリース署名設定はありません）
 - 実機・エミュレータでのインストールや動作確認は行っていません（Xiaomi 実機は未接続）。instrumentation テストもありません。
@@ -259,10 +269,11 @@ LRCLIB/NetEaseの✓は同期LRC候補、—は今回確認できなかったこ
 
 ## テストカバレッジ
 
-JVM 単体テストは18ファイル・158ケースで、Androidフレームワークに依存しないロジックを対象にしています。
+JVM 単体テストは19ファイル・163ケースで、Androidフレームワークに依存しないロジックを対象にしています。
 
 | ファイル | 件数 | 対象 |
 |---|---|---|
+| `audio/KickDetectorTest.kt` | 5 | 無音、単発キック、周期キック、持続ベースの再トリガー防止、高周波の誤検出防止 |
 | `core/foreground/ForegroundAppTrackerTest.kt` | 12 | resumed/PAUSED/STOPPEDのアクティビティ追跡、ポップアップ下の対象アプリ保持と復帰、同一パッケージ内の別アクティビティ、選択アプリによる非表示判定、権限なし・検知失敗時のfail-open |
 | `ui/HiddenAppsPickerDialogTest.kt` | 6 | インストール済みアプリの変換、除外・重複排除、ラベル補完、並べ替え、古い選択、選択切り替え |
 | `ui/lyrics/LyricLineMappingTest.kt` | 5 | TTMLシラブル・単語タイミングの本文への対応付け、CJK/欧文のアニメーション分割 |
@@ -309,4 +320,5 @@ JVM 単体テストは18ファイル・158ケースで、Androidフレームワ�
 - **島の位置移動**: 島の位置は長押し→ドラッグでのみ変更でき、設定画面に位置スライダーはありません。位置は曲やメディア状態と無関係に端末内へ保存されます。展開中はウィンドウが画面内に収まるよう一時的にクランプされ、縮小すると保存した位置へ戻ります。長押し後、指を動かさず離した場合は位置を変更しません。
 - **アイコン／ラベル解決**: PackageManager照会はバックグラウンドで行い、アイコンとラベルのメモリcacheはそれぞれ最大128件です。cacheは永続化しません。
 - **フォアグラウンドサービス**: 通知権限がない場合、Android 13+ では常駐通知が表示されないことがあります。MIUI の省電力設定によりサービスやリスナーが停止される可能性があります。
+- **キック同期の音声キャプチャ**: `AudioPlaybackCapture` は他アプリが許可した再生音だけを取得でき、DRM保護やキャプチャ非対応アプリの音声は解析できません。画面キャプチャ許可はOSの仕様上セッションごとに必要で、オーバーレイ停止やプロセス終了後は再許可が必要です。Bluetooth出力や端末・アプリによっては低域の取得特性が異なります。
 - **対象外**: Google Play 配布（`QUERY_ALL_PACKAGES` を使用）、リリース署名・最適化、多言語対応（画面は主に日本語、文字列リソースの一部は英語）、タブレット/横向き最適化。

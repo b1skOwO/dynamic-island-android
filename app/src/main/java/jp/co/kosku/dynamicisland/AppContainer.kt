@@ -12,6 +12,7 @@ import androidx.core.graphics.drawable.toBitmap
 import jp.co.kosku.dynamicisland.core.settings.IslandSettings
 import jp.co.kosku.dynamicisland.core.time.MonotonicClock
 import jp.co.kosku.dynamicisland.core.time.SystemMonotonicClock
+import jp.co.kosku.dynamicisland.audio.KickPulse
 import jp.co.kosku.dynamicisland.domain.IslandInput
 import jp.co.kosku.dynamicisland.domain.StateCoordinator
 import jp.co.kosku.dynamicisland.domain.model.AppNotificationItem
@@ -73,6 +74,8 @@ class AppContainer(context: Context) {
     val media = MutableStateFlow<MediaSnapshot?>(null)
     val artwork = MutableStateFlow<ImageBitmap?>(null)
     val mediaActions = MutableStateFlow(MediaActions())
+    val kickPulse = MutableStateFlow(KickPulse())
+    val kickCaptureActive = MutableStateFlow(false)
     val notifications = MutableStateFlow<List<AppNotificationItem>>(emptyList())
     val headsUp = MutableStateFlow<AppNotificationItem?>(null)
     val timer = MutableStateFlow<TimerInfo?>(null)
@@ -272,6 +275,24 @@ class AppContainer(context: Context) {
 
     fun onMediaActions(actions: MediaActions) {
         mediaActions.value = actions
+    }
+
+    /** Called from the audio capture thread for each detected kick onset. */
+    fun onKick(strength: Float) {
+        if (!settings.state.value.kickBounceEnabled || media.value?.isPlaying != true) return
+        val previous = kickPulse.value
+        kickPulse.value = KickPulse(
+            serial = previous.serial + 1L,
+            strength = strength.coerceIn(0f, 1f)
+        )
+    }
+
+    fun setKickCaptureActive(active: Boolean) {
+        kickCaptureActive.value = active
+        if (!active) {
+            val previous = kickPulse.value
+            kickPulse.value = KickPulse(serial = previous.serial, strength = 0f)
+        }
     }
 
     fun onNotifications(items: List<AppNotificationItem>) {

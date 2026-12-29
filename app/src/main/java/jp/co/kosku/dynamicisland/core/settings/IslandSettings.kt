@@ -20,7 +20,10 @@ data class IslandSettingsState(
     val islandXDp: Int = 0,
     val islandYDp: Int = 14,
     val hideWhenSelectedAppOpen: Boolean = false,
-    val hiddenAppPackages: Set<String> = emptySet()
+    val hiddenAppPackages: Set<String> = emptySet(),
+    val kickBounceEnabled: Boolean = false,
+    val kickBounceHeightDp: Int = 6,
+    val kickSensitivity: Float = 1.0F
 )
 
 /**
@@ -53,7 +56,10 @@ class IslandSettings(context: Context) {
             islandYDp = prefs.getInt(KEY_ISLAND_Y, legacyYDp)
                 .coerceIn(0, MAX_ISLAND_COORDINATE_DP),
             hideWhenSelectedAppOpen = prefs.getBoolean(KEY_HIDE_WHEN_SELECTED_APP_OPEN, false),
-            hiddenAppPackages = prefs.getStringSet(KEY_HIDDEN_APP_PACKAGES, emptySet())?.toSet().orEmpty()
+            hiddenAppPackages = prefs.getStringSet(KEY_HIDDEN_APP_PACKAGES, emptySet())?.toSet().orEmpty(),
+            kickBounceEnabled = prefs.getBoolean(KEY_KICK_BOUNCE_ENABLED, false),
+            kickBounceHeightDp = prefs.getInt(KEY_KICK_BOUNCE_HEIGHT, 6).coerceIn(2, 14),
+            kickSensitivity = prefs.getFloat(KEY_KICK_SENSITIVITY, 1.0F).coerceIn(0.5F, 2.0F)
         )
     }
 
@@ -80,6 +86,9 @@ class IslandSettings(context: Context) {
 
     fun setHideWhenSelectedAppOpen(enabled: Boolean) = update { it.copy(hideWhenSelectedAppOpen = enabled) }
     fun setHiddenAppPackages(packages: Set<String>) = update { it.copy(hiddenAppPackages = packages.toSet()) }
+    fun setKickBounceEnabled(enabled: Boolean) = update { it.copy(kickBounceEnabled = enabled) }
+    fun setKickBounceHeightDp(value: Int) = update { it.copy(kickBounceHeightDp = value.coerceIn(2, 14)) }
+    fun setKickSensitivity(value: Float) = update { it.copy(kickSensitivity = value.coerceIn(0.5F, 2.0F)) }
 
     private fun readProviderPriority(): List<String> {
         val saved = prefs.getString(KEY_PROVIDER_PRIORITY, null)
@@ -112,6 +121,9 @@ class IslandSettings(context: Context) {
             .putInt(KEY_ISLAND_Y, next.islandYDp)
             .putBoolean(KEY_HIDE_WHEN_SELECTED_APP_OPEN, next.hideWhenSelectedAppOpen)
             .putStringSet(KEY_HIDDEN_APP_PACKAGES, next.hiddenAppPackages.toSet())
+            .putBoolean(KEY_KICK_BOUNCE_ENABLED, next.kickBounceEnabled)
+            .putInt(KEY_KICK_BOUNCE_HEIGHT, next.kickBounceHeightDp)
+            .putFloat(KEY_KICK_SENSITIVITY, next.kickSensitivity)
             .apply()
         _state.value = next
     }
@@ -140,5 +152,8 @@ class IslandSettings(context: Context) {
         private const val MAX_ISLAND_COORDINATE_DP = 10_000
         private const val KEY_HIDE_WHEN_SELECTED_APP_OPEN = "hide_when_selected_app_open"
         private const val KEY_HIDDEN_APP_PACKAGES = "hidden_app_packages"
+        private const val KEY_KICK_BOUNCE_ENABLED = "kick_bounce_enabled"
+        private const val KEY_KICK_BOUNCE_HEIGHT = "kick_bounce_height_dp"
+        private const val KEY_KICK_SENSITIVITY = "kick_sensitivity"
     }
 }

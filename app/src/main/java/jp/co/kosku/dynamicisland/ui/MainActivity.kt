@@ -1,11 +1,13 @@
 package jp.co.kosku.dynamicisland.ui
 
 import android.Manifest
+import android.app.Activity
 import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -64,6 +66,9 @@ import jp.co.kosku.dynamicisland.domain.model.IslandContent
 import jp.co.kosku.dynamicisland.domain.model.IslandUiState
 import jp.co.kosku.dynamicisland.service.IslandNotificationService
 import jp.co.kosku.dynamicisland.service.IslandOverlayService
+import jp.co.kosku.dynamicisland.service.KickAudioCaptureService
+import java.util.Locale
+import kotlin.math.roundToInt
 
 private const val TAG = "MainActivity"
 
@@ -124,6 +129,7 @@ private fun SettingsScreen(container: AppContainer) {
     val islandState by container.islandState.collectAsState()
     val lyricDiagnostics by container.lyrics.diagnostics.collectAsState()
     val petitLyricsSuspected by container.lyrics.petitLyricsSuspectedUnavailable.collectAsState()
+    val kickCaptureActive by container.kickCaptureActive.collectAsState()
 
     var overlayGranted by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var listenerGranted by remember { mutableStateOf(isListenerGranted(context)) }
@@ -135,6 +141,51 @@ private fun SettingsScreen(container: AppContainer) {
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted -> notificationsGranted = granted }
+
+    val kickProjectionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val resultData = result.data
+        if (result.resultCode == Activity.RESULT_OK && resultData != null) {
+            container.settings.setKickBounceEnabled(true)
+            KickAudioCaptureService.start(context, result.resultCode, resultData)
+        } else {
+            container.settings.setKickBounceEnabled(false)
+            Toast.makeText(context, "音声キャプチャが許可されませんでした", Toast.LENGTH_SHORT).show()
+        }
+    }
+    val requestKickProjection: () -> Unit = {
+        try {
+            val manager = context.getSystemService(MediaProjectionManager::class.java)
+            if (manager != null) {
+                kickProjectionLauncher.launch(manager.createScreenCaptureIntent())
+            } else {
+                container.settings.setKickBounceEnabled(false)
+                Toast.makeText(context, "音声キャプチャを開始できません", Toast.LENGTH_SHORT).show()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "MediaProjection permission request failed", e)
+            container.settings.setKickBounceEnabled(false)
+            Toast.makeText(context, "音声キャプチャを開始できません", Toast.LENGTH_SHORT).show()
+        }
+    }
+    val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            requestKickProjection()
+        } else {
+            container.settings.setKickBounceEnabled(false)
+            Toast.makeText(context, "マイク権限が必要です", Toast.LENGTH_SHORT).show()
+        }
+    }
+    val requestKickCapture: () -> Unit = {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        } else {
+            requestKickProjection()
+        }
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -395,6 +446,70 @@ private fun SettingsScreen(container: AppContainer) {
                     steps = 6,
                     onValueChange = { container.settings.setHeadsUpDurationMs(it.toLong()) }
                 )
+            }
+        }
+
+        // ---- Kick-synced artwork bounce ----
+        Card(colors = CardDefaults.cardColors(containerColor = PanelColor)) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "キック同期サムネイル",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                SwitchRow(
+                    title = "キックでサムネイルを弾ませる",
+                    subtitle = "再生中の他アプリの音声を解析し、低音のキックに合わせてアートワークを跳ねさせます",
+                    checked = settings.kickBounceEnabled,
+                    onCheckedChange = { want ->
+                        container.settings.setKickBounceEnabled(want)
+                        if (want) {
+                            if (!kickCaptureActive) requestKickCapture()
+                        } else {
+                            KickAudioCaptureService.stop(context)
+                        }
+                    }
+                )
+                if (settings.kickBounceEnabled) {
+                    Text(
+                        text = if (kickCaptureActive) "音声キャプチャ実行中" else "音声キャプチャ停止中（許可が必要です）",
+                        fontSize = 11.sp,
+                        color = if (kickCaptureActive) Color(0xFF7CE38B) else Color(0xFFFFB74D)
+                    )
+                    if (!kickCaptureActive) {
+                        Button(
+                            onClick = requestKickCapture,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("音声キャプチャを許可して開始", fontSize = 13.sp)
+                        }
+                    }
+                    SliderRow(
+                        title = "弾む高さ",
+                        valueLabel = "${settings.kickBounceHeightDp} dp",
+                        value = settings.kickBounceHeightDp.toFloat(),
+                        range = 2f..14f,
+                        steps = 11,
+                        onValueChange = { container.settings.setKickBounceHeightDp(it.roundToInt()) }
+                    )
+                    SliderRow(
+                        title = "キック感度",
+                        valueLabel = String.format(Locale.US, "%.2f", settings.kickSensitivity),
+                        value = settings.kickSensitivity,
+                        range = 0.5f..2.0f,
+                        steps = 14,
+                        onValueChange = { container.settings.setKickSensitivity((it * 20f).roundToInt() / 20f) }
+                    )
+                    Text(
+                        text = "RECORD_AUDIO と画面キャプチャの許可が必要です。対応アプリの再生音のみ解析し、録音内容は保存・送信しません。DRM保護やキャプチャ非対応アプリの音声は取得できません。",
+                        fontSize = 10.sp,
+                        color = TextMutedColor,
+                        lineHeight = 15.sp
+                    )
+                }
             }
         }
 
