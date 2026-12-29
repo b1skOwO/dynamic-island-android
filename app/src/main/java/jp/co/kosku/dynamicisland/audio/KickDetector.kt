@@ -21,7 +21,10 @@ data class KickPulse(
  * The detector is deliberately small and allocation-free after construction so it can
  * run on the audio capture thread.
  */
-class KickDetector(sampleRate: Int) {
+class KickDetector(
+    sampleRate: Int,
+    private val minimumRms: Float = MINIMUM_RMS
+) {
 
     private val highPass = BiquadFilter.highPass(sampleRate.toFloat(), HIGH_PASS_HZ, FILTER_Q)
     private val lowPass = BiquadFilter.lowPass(sampleRate.toFloat(), LOW_PASS_HZ, FILTER_Q)
@@ -66,10 +69,10 @@ class KickDetector(sampleRate: Int) {
         val onsetLevel = sqrt(fastPower)
 
         val thresholdRatio = max(MINIMUM_THRESHOLD_RATIO, BASE_THRESHOLD_RATIO / sensitivity)
-        val envelopeFloor = max(slowEnvelope, MINIMUM_RMS)
+        val envelopeFloor = max(slowEnvelope, minimumRms)
         val ratio = onsetLevel / envelopeFloor
-        val isLoudEnough = onsetLevel >= MINIMUM_RMS
-        val isRising = previousOnsetLevel <= MINIMUM_RMS || onsetLevel > previousOnsetLevel * RISE_RATIO
+        val isLoudEnough = onsetLevel >= minimumRms
+        val isRising = previousOnsetLevel <= minimumRms || onsetLevel > previousOnsetLevel * RISE_RATIO
         val isOutsideCooldown = elapsedSeconds - lastKickSeconds >= COOLDOWN_SECONDS
         val isKick = isLoudEnough && isRising && isOutsideCooldown && ratio >= thresholdRatio
 
@@ -159,8 +162,12 @@ class KickDetector(sampleRate: Int) {
         private const val LOW_PASS_HZ = 170f
         private const val FILTER_Q = 0.707f
         private const val MINIMUM_RMS = 0.018f
-        private const val BASE_THRESHOLD_RATIO = 2.2f
-        private const val MINIMUM_THRESHOLD_RATIO = 1.35f
+        // Mixed music often has a sustained bass floor beneath every kick. A 2.2x
+        // rise requirement only catches kicks in sparse material (e.g. video speech
+        // or isolated drum hits); lower the requirement while keeping the adaptive
+        // envelope and cooldown so steady bass still does not retrigger repeatedly.
+        private const val BASE_THRESHOLD_RATIO = 1.6f
+        private const val MINIMUM_THRESHOLD_RATIO = 1.25f
         private const val RISE_RATIO = 1.12f
         private const val COOLDOWN_SECONDS = 0.14
         private const val FAST_ENVELOPE_TAU_SECONDS = 0.025f

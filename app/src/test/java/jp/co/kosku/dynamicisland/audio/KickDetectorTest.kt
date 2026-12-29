@@ -57,6 +57,34 @@ class KickDetectorTest {
     }
 
     @Test
+    fun kicksOverContinuousBassAreDetected() {
+        val detector = KickDetector(sampleRate)
+        val samples = ShortArray(sampleRate * 4) { index ->
+            val seconds = index.toDouble() / sampleRate
+            val bass = sin(2.0 * PI * 55.0 * seconds) * 0.30
+            val sinceKick = seconds % 0.5
+            val kick = if (sinceKick < 0.18) {
+                val envelope = exp(-sinceKick / 0.05)
+                (sin(2.0 * PI * 65.0 * sinceKick) * 0.8 +
+                    sin(2.0 * PI * 130.0 * sinceKick) * 0.2) * envelope
+            } else {
+                0.0
+            }
+            ((bass + kick) * Short.MAX_VALUE)
+                .toInt()
+                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                .toShort()
+        }
+
+        val detections = feed(detector, samples)
+
+        assertTrue(
+            "a song-like mix with persistent bass should still detect its kicks, got ${detections.size}",
+            detections.size >= 6
+        )
+    }
+
+    @Test
     fun steadyBassDoesNotKeepTriggering() {
         val detector = KickDetector(sampleRate)
         val samples = ShortArray(sampleRate * 2) { index ->
