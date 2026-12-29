@@ -130,6 +130,7 @@ private fun SettingsScreen(container: AppContainer) {
     val lyricDiagnostics by container.lyrics.diagnostics.collectAsState()
     val petitLyricsSuspected by container.lyrics.petitLyricsSuspectedUnavailable.collectAsState()
     val kickCaptureActive by container.kickCaptureActive.collectAsState()
+    val kickVisualizerFallbackActive by container.kickVisualizerFallbackActive.collectAsState()
 
     var overlayGranted by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var listenerGranted by remember { mutableStateOf(isListenerGranted(context)) }
@@ -462,7 +463,7 @@ private fun SettingsScreen(container: AppContainer) {
                 )
                 SwitchRow(
                     title = "キックでサムネイルを弾ませる",
-                    subtitle = "再生中の他アプリの音声を解析し、低音のキックに合わせてアートワークを跳ねさせます",
+                    subtitle = "再生中の他アプリの音声を解析し、低音のキックに合わせてアートワークを跳ねさせます。再生音を取得できないアプリはVisualizer方式へ切り替えます（マイクは使用しません）",
                     checked = settings.kickBounceEnabled,
                     onCheckedChange = { want ->
                         container.settings.setKickBounceEnabled(want)
@@ -475,9 +476,17 @@ private fun SettingsScreen(container: AppContainer) {
                 )
                 if (settings.kickBounceEnabled) {
                     Text(
-                        text = if (kickCaptureActive) "音声キャプチャ実行中" else "音声キャプチャ停止中（許可が必要です）",
+                        text = when {
+                            !kickCaptureActive -> "音声キャプチャ停止中（許可が必要です）"
+                            kickVisualizerFallbackActive -> "音声キャプチャ実行中（Visualizerフォールバック）"
+                            else -> "音声キャプチャ実行中（再生音）"
+                        },
                         fontSize = 11.sp,
-                        color = if (kickCaptureActive) Color(0xFF7CE38B) else Color(0xFFFFB74D)
+                        color = if (kickCaptureActive) {
+                            if (kickVisualizerFallbackActive) Color(0xFFFFB74D) else Color(0xFF7CE38B)
+                        } else {
+                            Color(0xFFFFB74D)
+                        }
                     )
                     if (!kickCaptureActive) {
                         Button(
@@ -504,7 +513,7 @@ private fun SettingsScreen(container: AppContainer) {
                         onValueChange = { container.settings.setKickSensitivity((it * 20f).roundToInt() / 20f) }
                     )
                     Text(
-                        text = "RECORD_AUDIO と画面キャプチャの許可が必要です。対応アプリの再生音のみ解析し、録音内容は保存・送信しません。DRM保護やキャプチャ非対応アプリの音声は取得できません。",
+                        text = "RECORD_AUDIO と画面キャプチャの許可が必要です。再生音を取得できない場合はVisualizerによるシステム出力解析へ自動で切り替えます（マイクは使用しません）。端末・DRM・再生方式によっては取得できない場合があります。録音内容は保存・送信しません。",
                         fontSize = 10.sp,
                         color = TextMutedColor,
                         lineHeight = 15.sp

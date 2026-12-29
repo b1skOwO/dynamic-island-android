@@ -19,6 +19,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -26,6 +27,7 @@ import androidx.core.content.ContextCompat
 import jp.co.kosku.dynamicisland.DynamicIslandApp
 import jp.co.kosku.dynamicisland.R
 import jp.co.kosku.dynamicisland.audio.KickDetector
+import jp.co.kosku.dynamicisland.audio.PlaybackSilenceTracker
 import jp.co.kosku.dynamicisland.ui.MainActivity
 
 /**
@@ -33,7 +35,10 @@ import jp.co.kosku.dynamicisland.ui.MainActivity
  * and forwards kick onsets to the process-wide [jp.co.kosku.dynamicisland.AppContainer].
  *
  * Audio Playback Capture only works for apps that allow capture and does not affect
- * playback itself; recording requires the RECORD_AUDIO runtime permission.
+ * playback itself; recording requires the RECORD_AUDIO runtime permission. When a
+ * playing app returns digital silence to AudioPlaybackCapture, the service falls
+ * back to the global output-mix Visualizer (no microphone input) so apps such as
+ * Spotify can still drive the artwork bounce on supported devices.
  */
 class KickAudioCaptureService : Service() {
 
@@ -46,6 +51,7 @@ class KickAudioCaptureService : Service() {
     private var projectionCallback: MediaProjection.Callback? = null
     private var audioRecord: AudioRecord? = null
     private var captureThread: Thread? = null
+    private var visualizerFallback: KickVisualizerCapture? = null
 
     @Volatile
     private var isCapturing = false
@@ -186,6 +192,8 @@ class KickAudioCaptureService : Service() {
     private fun captureLoop(record: AudioRecord) {
         val samples = ShortArray(READ_SAMPLES)
         val detector = KickDetector(SAMPLE_RATE)
+        val silenceTracker = PlaybackSilenceTracker()
+        var visualizerWanted = false
         while (isCapturing) {
             val read = try {
                 record.read(samples, 0, samples.size)
@@ -193,18 +201,76 @@ class KickAudioCaptureService : Service() {
                 if (isCapturing) Log.w(TAG, "Playback audio read failed", e)
                 -1
             }
-            if (read <= 0) {
-                if (read < 0) break
+            if (!isCapturing) break
+            if (read < 0) {
+                Log.w(TAG, "Playback audio read failed")
+                mainHandler.post {
+                    if (isCapturing) stopSelf()
+                }
+                break
+            }
+
+            val nowMs = SystemClock.elapsedRealtime()
+            val mediaPlaying = container.media.value?.isPlaying == true
+            val hasSignal = read > 0 && hasSignal(samples, read)
+            val wanted = silenceTracker.observe(hasSignal, mediaPlaying, nowMs)
+            if (wanted != visualizerWanted) {
+                visualizerWanted = wanted
+                mainHandler.post {
+                    if (wanted) {
+                        if (isCapturing) setVisualizerFallbackEnabled(true)
+                    } else {
+                        setVisualizerFallbackEnabled(false)
+                    }
+                }
+            }
+            if (read == 0) {
+                if (!sleepBriefly()) break
                 continue
             }
+
             detector.sensitivity = container.settings.state.value.kickSensitivity
             val strength = detector.process(samples, read) ?: continue
             container.onKick(strength)
         }
     }
 
+    private fun setVisualizerFallbackEnabled(enabled: Boolean) {
+        if (enabled) {
+            if (visualizerFallback != null) return
+            val fallback = KickVisualizerCapture(container)
+            if (fallback.start()) {
+                visualizerFallback = fallback
+                container.setKickVisualizerFallbackActive(true)
+            } else {
+                fallback.release()
+                container.setKickVisualizerFallbackActive(false)
+            }
+        } else {
+            visualizerFallback?.release()
+            visualizerFallback = null
+            container.setKickVisualizerFallbackActive(false)
+        }
+    }
+
+    private fun hasSignal(samples: ShortArray, length: Int): Boolean {
+        for (index in 0 until length) {
+            if (samples[index].toInt() != 0) return true
+        }
+        return false
+    }
+
+    private fun sleepBriefly(): Boolean = try {
+        Thread.sleep(IDLE_READ_SLEEP_MS)
+        true
+    } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+        false
+    }
+
     private fun releaseCapture() {
         isCapturing = false
+        setVisualizerFallbackEnabled(false)
         val record = audioRecord
         audioRecord = null
         if (record != null) {
@@ -304,6 +370,7 @@ class KickAudioCaptureService : Service() {
         private const val READ_SAMPLES = 512
         private const val MINIMUM_BUFFER_BYTES = 4_096
         private const val THREAD_JOIN_TIMEOUT_MS = 300L
+        private const val IDLE_READ_SLEEP_MS = 10L
 
         fun start(context: Context, resultCode: Int, resultData: Intent) {
             try {

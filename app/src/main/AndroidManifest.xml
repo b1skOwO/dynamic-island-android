@@ -6,8 +6,10 @@
     <!-- Persistent foreground service (Android 14+ specialUse type) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-    <!-- Optional kick-synced artwork bounce: MediaProjection audio playback capture -->
+    <!-- Optional kick-synced artwork bounce: MediaProjection audio playback capture
+         with a microphone-free global Visualizer fallback for apps that block capture. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- Foreground-service notification visibility on Android 13+ -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />

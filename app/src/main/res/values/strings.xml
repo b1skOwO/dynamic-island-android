@@ -6,7 +6,7 @@
     <string name="foreground_notification_title">Dynamic Island is running</string>
     <string name="foreground_notification_text">Tap to open settings</string>
     <string name="kick_capture_channel_name">Kick audio capture</string>
-    <string name="kick_capture_channel_description">Analyzes playback audio to sync artwork bounce with kick onsets.</string>
+    <string name="kick_capture_channel_description">Analyzes playback audio, with a global Visualizer fallback for apps that block playback capture, to sync artwork bounce with kick onsets.</string>
     <string name="kick_capture_notification_title">Kick Bounce is listening</string>
     <string name="kick_capture_notification_text">Tap to open settings</string>
 </resources>
