@@ -13,14 +13,12 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
-import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -28,19 +26,14 @@ import androidx.core.content.ContextCompat
 import jp.co.kosku.dynamicisland.DynamicIslandApp
 import jp.co.kosku.dynamicisland.R
 import jp.co.kosku.dynamicisland.audio.KickDetector
-import jp.co.kosku.dynamicisland.audio.PlaybackSilenceTracker
 import jp.co.kosku.dynamicisland.ui.MainActivity
 
 /**
  * Captures playback audio from other apps through a user-approved [MediaProjection]
  * and forwards kick onsets to the process-wide [jp.co.kosku.dynamicisland.AppContainer].
  *
- * Audio Playback Capture only works for apps that allow capture. Some music apps
- * (especially DRM-protected streaming apps) report silence to it. When playback
- * capture stays silent while media is playing, the service falls back to the
- * microphone so speaker playback can still drive the artwork bounce. The
- * microphone is only used while this foreground service is active and media is
- * playing; it returns to playback capture after media goes idle.
+ * Audio Playback Capture only works for apps that allow capture and does not affect
+ * playback itself; recording requires the RECORD_AUDIO runtime permission.
  */
 class KickAudioCaptureService : Service() {
 
@@ -53,15 +46,9 @@ class KickAudioCaptureService : Service() {
     private var projectionCallback: MediaProjection.Callback? = null
     private var audioRecord: AudioRecord? = null
     private var captureThread: Thread? = null
-    private var microphoneTypeAllowed = false
-    @Volatile private var running = false
-    @Volatile private var captureGeneration = 0L
-    @Volatile private var captureSource = CaptureSource.PLAYBACK
 
-    private enum class CaptureSource {
-        PLAYBACK,
-        MICROPHONE
-    }
+    @Volatile
+    private var isCapturing = false
 
     override fun onCreate() {
         super.onCreate()
@@ -96,30 +83,22 @@ class KickAudioCaptureService : Service() {
 
     override fun onDestroy() {
         releaseCapture()
+        container.setKickCaptureActive(false)
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
 
-    private fun startAsForeground(): Boolean {
-        val projectionType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-        val typesWithMicrophone = projectionType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-        return try {
-            ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), typesWithMicrophone)
-            microphoneTypeAllowed = true
-            true
-        } catch (first: Exception) {
-            // A device or OS policy may reject the microphone foreground-service
-            // type. Keep the original playback-capture behavior in that case.
-            Log.w(TAG, "Microphone foreground service type unavailable; using playback capture only", first)
-            try {
-                ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), projectionType)
-                microphoneTypeAllowed = false
-                true
-            } catch (second: Exception) {
-                Log.e(TAG, "Unable to start media projection foreground service", second)
-                false
-            }
-        }
+    private fun startAsForeground(): Boolean = try {
+        ServiceCompat.startForeground(
+            this,
+            NOTIFICATION_ID,
+            buildNotification(),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        )
+        true
+    } catch (e: Exception) {
+        Log.e(TAG, "Unable to start media projection foreground service", e)
+        false
     }
 
     private fun startCapture(resultCode: Int, resultData: Intent): Boolean {
@@ -151,257 +130,93 @@ class KickAudioCaptureService : Service() {
         mediaProjection = projection
         projectionCallback = callback
 
-        val playback = buildPlaybackAudioRecord(projection)
-        if (playback != null && startRecordingLoop(playback, CaptureSource.PLAYBACK)) {
-            return true
+        val record = try {
+            buildAudioRecord(projection)
+        } catch (e: Exception) {
+            Log.e(TAG, "Unable to create playback AudioRecord", e)
+            null
         }
-        if (startMicrophoneFallback()) {
-            Log.w(TAG, "Playback capture unavailable; using microphone fallback")
-            return true
+        if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
+            Log.w(TAG, "Playback AudioRecord unavailable")
+            record?.release()
+            releaseCapture()
+            return false
         }
 
-        Log.w(TAG, "No usable audio capture source")
-        releaseCapture()
-        return false
-    }
-
-    private fun startRecordingLoop(record: AudioRecord, source: CaptureSource): Boolean {
         try {
             record.startRecording()
         } catch (e: Exception) {
-            Log.e(TAG, "Unable to start $source capture", e)
-            runCatching { record.release() }
+            Log.e(TAG, "Unable to start recording playback audio", e)
+            record.release()
+            releaseCapture()
             return false
         }
 
         audioRecord = record
-        captureSource = source
-        running = true
-        captureGeneration += 1
-        val generation = captureGeneration
-        captureThread = Thread(
-            { captureLoop(record, source, generation) },
-            "KickAudioCapture"
-        ).apply { start() }
+        isCapturing = true
         container.setKickCaptureActive(true)
-        container.setKickMicFallbackActive(source == CaptureSource.MICROPHONE)
+        captureThread = Thread({ captureLoop(record) }, "KickAudioCapture").apply { start() }
         return true
     }
 
-    private fun startMicrophoneFallback(): Boolean {
-        if (!microphoneTypeAllowed) return false
-        for (source in MICROPHONE_SOURCES) {
-            val record = buildMicrophoneAudioRecord(source) ?: continue
-            if (startRecordingLoop(record, CaptureSource.MICROPHONE)) return true
-        }
-        return false
-    }
-
-    private fun captureLoop(record: AudioRecord, source: CaptureSource, generation: Long) {
-        val samples = ShortArray(READ_SAMPLES)
-        val detector = if (source == CaptureSource.MICROPHONE) {
-            KickDetector(SAMPLE_RATE, minimumRms = MICROPHONE_MINIMUM_RMS)
-        } else {
-            KickDetector(SAMPLE_RATE)
-        }
-        val silenceTracker = PlaybackSilenceTracker()
-        var switchRequested = false
-        var notPlayingSinceMs: Long? = null
-
-        while (running && generation == captureGeneration) {
-            val read = try {
-                record.read(samples, 0, samples.size)
-            } catch (e: Exception) {
-                if (running && generation == captureGeneration) {
-                    Log.w(TAG, "Audio read failed ($source)", e)
-                }
-                -1
-            }
-            if (!running || generation != captureGeneration) break
-            if (read < 0) {
-                Log.w(TAG, "Audio read ended ($source)")
-                mainHandler.post {
-                    if (generation == captureGeneration) stopSelf()
-                }
-                break
-            }
-
-            val nowMs = SystemClock.elapsedRealtime()
-            val mediaPlaying = container.media.value?.isPlaying == true
-            if (source == CaptureSource.PLAYBACK) {
-                val hasSignal = read > 0 && hasSignal(samples, read)
-                if (!switchRequested && microphoneTypeAllowed &&
-                    silenceTracker.observe(hasSignal, mediaPlaying, nowMs)
-                ) {
-                    switchRequested = true
-                    mainHandler.post {
-                        if (generation == captureGeneration) {
-                            switchToMicrophone(generation)
-                        }
-                    }
-                }
-                if (read == 0) {
-                    if (!sleepBriefly()) break
-                    continue
-                }
-            } else {
-                if (!mediaPlaying) {
-                    val since = notPlayingSinceMs ?: nowMs.also { notPlayingSinceMs = it }
-                    if (!switchRequested && nowMs - since >= MICROPHONE_IDLE_SWITCH_MS) {
-                        switchRequested = true
-                        mainHandler.post {
-                            if (generation == captureGeneration) {
-                                switchBackToPlayback(generation)
-                            }
-                        }
-                    }
-                } else {
-                    notPlayingSinceMs = null
-                }
-                if (read == 0) {
-                    if (!sleepBriefly()) break
-                    continue
-                }
-            }
-
-            detector.sensitivity = container.settings.state.value.kickSensitivity
-            detector.process(samples, read)?.let(container::onKick)
-        }
-    }
-
-    private fun switchToMicrophone(expectedGeneration: Long) {
-        if (!running || expectedGeneration != captureGeneration ||
-            captureSource != CaptureSource.PLAYBACK
-        ) return
-        stopLoop()
-        if (startMicrophoneFallback()) {
-            Log.i(TAG, "Switched to microphone fallback")
-            return
-        }
-        Log.w(TAG, "Microphone fallback failed; restoring playback capture")
-        restorePlaybackOrStop()
-    }
-
-    private fun switchBackToPlayback(expectedGeneration: Long) {
-        if (!running || expectedGeneration != captureGeneration ||
-            captureSource != CaptureSource.MICROPHONE
-        ) return
-        stopLoop()
-        val projection = mediaProjection
-        val playback = projection?.let { buildPlaybackAudioRecord(it) }
-        if (playback != null && startRecordingLoop(playback, CaptureSource.PLAYBACK)) {
-            Log.i(TAG, "Switched back to playback capture")
-            return
-        }
-        Log.w(TAG, "Playback capture restore failed; retrying microphone")
-        if (!startMicrophoneFallback()) {
-            stopSelf()
-        }
-    }
-
-    private fun restorePlaybackOrStop() {
-        val projection = mediaProjection
-        val playback = projection?.let { buildPlaybackAudioRecord(it) }
-        if (playback != null && startRecordingLoop(playback, CaptureSource.PLAYBACK)) return
-        stopSelf()
-    }
-
-    private fun buildPlaybackAudioRecord(projection: MediaProjection): AudioRecord? {
-        val minimumBytes = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        if (minimumBytes <= 0) {
-            Log.w(TAG, "Unable to query playback capture buffer size")
-            return null
-        }
+    private fun buildAudioRecord(projection: MediaProjection): AudioRecord {
         val captureConfig = AudioPlaybackCaptureConfiguration.Builder(projection)
             .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
             .addMatchingUsage(AudioAttributes.USAGE_GAME)
             .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
             .build()
-        val record = try {
-            AudioRecord.Builder()
-                .setAudioFormat(monoAudioFormat())
-                .setBufferSizeInBytes(maxOf(minimumBytes * 2, MINIMUM_BUFFER_BYTES))
-                .setAudioPlaybackCaptureConfig(captureConfig)
-                .build()
-        } catch (e: Exception) {
-            Log.w(TAG, "Unable to create playback AudioRecord", e)
-            null
-        }
-        if (record?.state != AudioRecord.STATE_INITIALIZED) {
-            Log.w(TAG, "Playback AudioRecord unavailable")
-            runCatching { record?.release() }
-            return null
-        }
-        return record
-    }
-
-    private fun buildMicrophoneAudioRecord(source: Int): AudioRecord? {
+        val audioFormat = AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(SAMPLE_RATE)
+            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+            .build()
         val minimumBytes = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
-        if (minimumBytes <= 0) {
-            Log.w(TAG, "Unable to query microphone buffer size")
-            return null
-        }
-        val record = try {
-            AudioRecord.Builder()
-                .setAudioSource(source)
-                .setAudioFormat(monoAudioFormat())
-                .setBufferSizeInBytes(maxOf(minimumBytes * 2, MINIMUM_BUFFER_BYTES))
-                .build()
-        } catch (e: Exception) {
-            Log.w(TAG, "Unable to create microphone AudioRecord (source=$source)", e)
-            null
-        }
-        if (record?.state != AudioRecord.STATE_INITIALIZED) {
-            Log.w(TAG, "Microphone AudioRecord unavailable (source=$source)")
-            runCatching { record?.release() }
-            return null
-        }
-        return record
+        val bufferBytes = maxOf(minimumBytes * 2, MINIMUM_BUFFER_BYTES)
+        return AudioRecord.Builder()
+            .setAudioFormat(audioFormat)
+            .setBufferSizeInBytes(bufferBytes)
+            .setAudioPlaybackCaptureConfig(captureConfig)
+            .build()
     }
 
-    private fun monoAudioFormat(): AudioFormat = AudioFormat.Builder()
-        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-        .setSampleRate(SAMPLE_RATE)
-        .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-        .build()
-
-    private fun hasSignal(samples: ShortArray, length: Int): Boolean {
-        for (index in 0 until length) {
-            if (samples[index].toInt() != 0) return true
+    private fun captureLoop(record: AudioRecord) {
+        val samples = ShortArray(READ_SAMPLES)
+        val detector = KickDetector(SAMPLE_RATE)
+        while (isCapturing) {
+            val read = try {
+                record.read(samples, 0, samples.size)
+            } catch (e: Exception) {
+                if (isCapturing) Log.w(TAG, "Playback audio read failed", e)
+                -1
+            }
+            if (read <= 0) {
+                if (read < 0) break
+                continue
+            }
+            detector.sensitivity = container.settings.state.value.kickSensitivity
+            val strength = detector.process(samples, read) ?: continue
+            container.onKick(strength)
         }
-        return false
     }
 
-    private fun sleepBriefly(): Boolean = try {
-        Thread.sleep(IDLE_READ_SLEEP_MS)
-        true
-    } catch (_: InterruptedException) {
-        Thread.currentThread().interrupt()
-        false
-    }
-
-    private fun stopLoop() {
-        running = false
-        captureGeneration += 1
+    private fun releaseCapture() {
+        isCapturing = false
         val record = audioRecord
         audioRecord = null
-        val thread = captureThread
-        captureThread = null
         if (record != null) {
             try {
                 record.stop()
             } catch (e: Exception) {
                 Log.d(TAG, "AudioRecord stop failed: ${e.message}")
             }
+            record.release()
         }
+        val thread = captureThread
+        captureThread = null
         if (thread != null && thread !== Thread.currentThread()) {
             try {
                 thread.join(THREAD_JOIN_TIMEOUT_MS)
@@ -409,20 +224,6 @@ class KickAudioCaptureService : Service() {
                 Thread.currentThread().interrupt()
             }
         }
-        if (record != null) {
-            try {
-                record.release()
-            } catch (e: Exception) {
-                Log.d(TAG, "AudioRecord release failed: ${e.message}")
-            }
-        }
-    }
-
-    private fun releaseCapture() {
-        stopLoop()
-        container.setKickCaptureActive(false)
-        container.setKickMicFallbackActive(false)
-
         val callback = projectionCallback
         val projection = mediaProjection
         projectionCallback = null
@@ -503,13 +304,6 @@ class KickAudioCaptureService : Service() {
         private const val READ_SAMPLES = 512
         private const val MINIMUM_BUFFER_BYTES = 4_096
         private const val THREAD_JOIN_TIMEOUT_MS = 300L
-        private const val IDLE_READ_SLEEP_MS = 10L
-        private const val MICROPHONE_IDLE_SWITCH_MS = 3_000L
-        private const val MICROPHONE_MINIMUM_RMS = 0.006f
-        private val MICROPHONE_SOURCES = intArrayOf(
-            MediaRecorder.AudioSource.UNPROCESSED,
-            MediaRecorder.AudioSource.MIC
-        )
 
         fun start(context: Context, resultCode: Int, resultData: Intent) {
             try {

@@ -76,7 +76,6 @@ class AppContainer(context: Context) {
     val mediaActions = MutableStateFlow(MediaActions())
     val kickPulse = MutableStateFlow(KickPulse())
     val kickCaptureActive = MutableStateFlow(false)
-    val kickMicFallbackActive = MutableStateFlow(false)
     val notifications = MutableStateFlow<List<AppNotificationItem>>(emptyList())
     val headsUp = MutableStateFlow<AppNotificationItem?>(null)
     val timer = MutableStateFlow<TimerInfo?>(null)
@@ -291,14 +290,9 @@ class AppContainer(context: Context) {
     fun setKickCaptureActive(active: Boolean) {
         kickCaptureActive.value = active
         if (!active) {
-            kickMicFallbackActive.value = false
             val previous = kickPulse.value
             kickPulse.value = KickPulse(serial = previous.serial, strength = 0f)
         }
-    }
-
-    fun setKickMicFallbackActive(active: Boolean) {
-        kickMicFallbackActive.value = active
     }
 
     fun onNotifications(items: List<AppNotificationItem>) {

@@ -21,10 +21,7 @@ data class KickPulse(
  * The detector is deliberately small and allocation-free after construction so it can
  * run on the audio capture thread.
  */
-class KickDetector(
-    sampleRate: Int,
-    private val minimumRms: Float = MINIMUM_RMS
-) {
+class KickDetector(sampleRate: Int) {
 
     private val highPass = BiquadFilter.highPass(sampleRate.toFloat(), HIGH_PASS_HZ, FILTER_Q)
     private val lowPass = BiquadFilter.lowPass(sampleRate.toFloat(), LOW_PASS_HZ, FILTER_Q)
@@ -69,10 +66,10 @@ class KickDetector(
         val onsetLevel = sqrt(fastPower)
 
         val thresholdRatio = max(MINIMUM_THRESHOLD_RATIO, BASE_THRESHOLD_RATIO / sensitivity)
-        val envelopeFloor = max(slowEnvelope, minimumRms)
+        val envelopeFloor = max(slowEnvelope, MINIMUM_RMS)
         val ratio = onsetLevel / envelopeFloor
-        val isLoudEnough = onsetLevel >= minimumRms
-        val isRising = previousOnsetLevel <= minimumRms || onsetLevel > previousOnsetLevel * RISE_RATIO
+        val isLoudEnough = onsetLevel >= MINIMUM_RMS
+        val isRising = previousOnsetLevel <= MINIMUM_RMS || onsetLevel > previousOnsetLevel * RISE_RATIO
         val isOutsideCooldown = elapsedSeconds - lastKickSeconds >= COOLDOWN_SECONDS
         val isKick = isLoudEnough && isRising && isOutsideCooldown && ratio >= thresholdRatio
 
